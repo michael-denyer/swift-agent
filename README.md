@@ -61,7 +61,7 @@ A server started with `--language-only`, as earlier versions of this launcher di
 | `SWIFT_HOME` | `~/.local/share/swift` | Logs, pidfile, start lock. |
 | `SWIFT_MODEL` | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | The model splash serves, as `splash serve --model` takes it. |
 | `SWIFT_PORT` | `8000` | Server port on `127.0.0.1`, splash's default. |
-| `SWIFT_SERVE_ARGS` | *(unset)* | Extra shell-quoted flags appended to `splash serve`, e.g. `--ple-memory off --idle-release 30m` on 64 GB+ Macs. |
+| `SWIFT_SERVE_ARGS` | *(unset)* | Extra shell-quoted flags appended to `splash serve`, e.g. `--ple-memory off --idle-release 30m --offline` on 64 GB+ Macs once weights are cached. |
 
 The launcher checks `GET /ready`, reads the model id from `GET /v1/models`, and sends requests to `POST /v1/chat/completions` without streaming.
 
