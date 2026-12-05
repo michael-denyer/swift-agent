@@ -46,7 +46,7 @@ swift-ask --status
 swift-ask --stop
 ```
 
-The prompt comes from stdin when no positional argument is given. Only the answer goes to stdout; timing and errors go to stderr. The model's thinking is dropped from the output. The default effort is `high` (Qwen4's standard reasoning level; Qwen4 takes `low`, `high`, and `xhigh`, and splash maps `medium` to `high`, `minimal` to `low`, and `max` to `xhigh`), and the default token budget is 32768, including thinking. `--thinking-budget N` caps thinking tokens before splash closes the think block so the model still writes its answer.
+The prompt comes from stdin when no positional argument is given. Only the answer goes to stdout; timing and errors go to stderr. The model's thinking is dropped from the output. The default effort is `high` (Qwen4's standard reasoning level; Qwen4 takes `low`, `high`, and `xhigh`, and splash maps `medium` to `high`, `minimal` to `low`, and `max` to `xhigh`), and the default token budget is 32768, including thinking. `--thinking-budget N` caps thinking tokens before splash closes the think block so the model still writes its answer. `--no-think` disables thinking and applies Qwen4's published non-thinking sampling (`temperature=0.7`, `top_p=0.8`, `presence_penalty=1.5`); thinking requests use splash's Qwen defaults (`temperature=1.0`, `top_p=0.95`, `top_k=20`).
 
 `--image PATH` attaches an image file to the prompt, and it can be repeated. `swift-ask` reads each file before it starts the server and stops with an error when a file is missing or its extension is not an image type. splash loads the model's vision projector at start: Qwen4-35B-A3B, Bonsai 2.5, and Swift 1.5 all have one. With the projector, an idle Bonsai 2.5 server allocated about 11.7 GB, against 10.3 GB without it.
 
@@ -61,6 +61,7 @@ A server started with `--language-only`, as earlier versions of this launcher di
 | `SWIFT_HOME` | `~/.local/share/swift` | Logs, pidfile, start lock. |
 | `SWIFT_MODEL` | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | The model splash serves, as `splash serve --model` takes it. |
 | `SWIFT_PORT` | `8000` | Server port on `127.0.0.1`, splash's default. |
+| `SWIFT_SERVE_ARGS` | *(unset)* | Extra shell-quoted flags appended to `splash serve`, e.g. `--ple-memory off --idle-release 30m` on 64 GB+ Macs. |
 
 The launcher checks `GET /ready`, reads the model id from `GET /v1/models`, and sends requests to `POST /v1/chat/completions` without streaming.
 

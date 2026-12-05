@@ -7,6 +7,7 @@ import fcntl
 import json
 import mimetypes
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -108,15 +109,25 @@ def server_still_named():
     return server_pid() is not None
 
 
+def serve_args():
+    raw = os.environ.get("SWIFT_SERVE_ARGS") or ""
+    try:
+        extra = shlex.split(raw)
+    except ValueError as error:
+        die(f"invalid SWIFT_SERVE_ARGS: {error}")
+    return [*SERVE_ARGS, *extra]
+
+
 def spawn():
     """Start splash serve detached and return a callable reporting it still runs."""
     splash = shutil.which("splash")
     if splash is None:
         die("splash is not installed, run: brew install incoai/tap/splash")
+    extra_args = serve_args()
     LOGFILE.parent.mkdir(parents=True, exist_ok=True)
     with open(LOGFILE, "a") as log:
         child = subprocess.Popen(
-            [splash, "serve", "--model", MODEL, "--port", str(PORT), *SERVE_ARGS],
+            [splash, "serve", "--model", MODEL, "--port", str(PORT), *extra_args],
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -197,6 +208,10 @@ def ask(
         "max_tokens": max_tokens,
         "reasoning_effort": effort,
     }
+    if effort == "none":
+        # Qwen4's published non-thinking sampling preset (thinking mode uses
+        # splash's family defaults: temperature 1.0, top_p 0.95, top_k 20).
+        payload.update({"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5})
     if thinking_budget is not None:
         payload["thinking_token_budget"] = thinking_budget
     body = json.dumps(payload).encode()
