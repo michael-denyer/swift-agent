@@ -17,15 +17,18 @@ import urllib.request
 from pathlib import Path
 
 SWIFT_HOME = Path(os.environ.get("SWIFT_HOME") or Path.home() / ".local/share/swift")
-MODEL = os.environ.get("SWIFT_MODEL") or "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0"
+MODEL = os.environ.get("SWIFT_MODEL") or "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
 PORT = int(os.environ.get("SWIFT_PORT") or 8000)
 BASE_URL = f"http://127.0.0.1:{PORT}"
 PIDFILE = SWIFT_HOME / "server.pid"
 LOCKFILE = SWIFT_HOME / "start.lock"
 LOGFILE = SWIFT_HOME / "logs/server.log"
 SERVE_ARGS = ["--no-webui"]
-# The first start may download the model, about 7.3 GB for the default, so the
-# health wait is long. Later starts load from the Hugging Face cache.
+# Bypass environment HTTP proxies for loopback traffic to the local server.
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# The first start may download the model, about 37 GB for the default
+# (weights, vision projector, and DFlash2 draft), so the health wait is long.
+# Later starts load from the Hugging Face cache.
 HEALTH_TIMEOUT = 1800.0
 REQUEST_TIMEOUT = 1800.0
 STOP_TIMEOUT = 20.0
@@ -55,10 +58,10 @@ def health():
     from /v1/models, falling back to the configured model when that list is empty.
     """
     try:
-        with urllib.request.urlopen(f"{BASE_URL}/ready", timeout=2.0) as response:
+        with DIRECT.open(f"{BASE_URL}/ready", timeout=2.0) as response:
             if response.status != 200:
                 return None
-        with urllib.request.urlopen(f"{BASE_URL}/v1/models", timeout=2.0) as response:
+        with DIRECT.open(f"{BASE_URL}/v1/models", timeout=2.0) as response:
             data = json.load(response).get("data") or []
     except (OSError, ValueError):
         return None
@@ -78,7 +81,7 @@ def server_pid():
 
     A pid outlives its process, so after a crash or a reboot the pidfile can name an
     unrelated live process. Identity is a command line that runs splash serve with
-    this script's model.
+    this script's model and port.
     """
     pid = read_pid()
     if pid is None:
@@ -91,7 +94,12 @@ def server_pid():
     )
     command = probe.stdout
     return (
-        pid if "splash" in command and "serve" in command and MODEL in command else None
+        pid
+        if "splash" in command
+        and "serve" in command
+        and MODEL in command
+        and f"--port {PORT}" in command
+        else None
     )
 
 
@@ -174,21 +182,24 @@ def image_part(path):
     return {"type": "image_url", "image_url": {"url": url}}
 
 
-def ask(model, prompt, system, effort, max_tokens, image_parts=()):
+def ask(
+    model, prompt, system, effort, max_tokens, image_parts=(), thinking_budget=None
+):
     messages = [{"role": "system", "content": system}] if system else []
     if image_parts:
         content = [*image_parts, {"type": "text", "text": prompt}]
     else:
         content = prompt
     messages.append({"role": "user", "content": content})
-    body = json.dumps(
-        {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "reasoning_effort": effort,
-        }
-    ).encode()
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "reasoning_effort": effort,
+    }
+    if thinking_budget is not None:
+        payload["thinking_token_budget"] = thinking_budget
+    body = json.dumps(payload).encode()
     request = urllib.request.Request(
         f"{BASE_URL}/v1/chat/completions",
         data=body,
@@ -197,7 +208,7 @@ def ask(model, prompt, system, effort, max_tokens, image_parts=()):
     )
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        with DIRECT.open(request, timeout=REQUEST_TIMEOUT) as response:
             return json.load(response), time.monotonic() - started
     except urllib.error.HTTPError as error:
         detail = error.read().decode(errors="replace").strip()
@@ -219,7 +230,6 @@ def stop():
     pid = server_pid()
     if pid is None:
         stale = read_pid()
-        PIDFILE.unlink(missing_ok=True)
         model = health()
         if model:
             print(
@@ -228,6 +238,7 @@ def stop():
                 file=sys.stderr,
             )
             return 1
+        PIDFILE.unlink(missing_ok=True)
         note = "no server running"
         if stale is not None:
             note += f", discarded a pidfile naming pid {stale}"
@@ -256,7 +267,15 @@ def ask_once_restarting(prompt, args):
     for attempt in (1, 2):
         model = ensure_running()
         try:
-            return ask(model, prompt, args.system, effort, args.max_tokens, image_parts)
+            return ask(
+                model,
+                prompt,
+                args.system,
+                effort,
+                args.max_tokens,
+                image_parts,
+                args.thinking_budget,
+            )
         except (OSError, ValueError) as error:
             if attempt == 2:
                 die(f"the completion request failed: {error}")
@@ -270,8 +289,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompt", nargs="?", help="prompt text, or stdin when absent")
     parser.add_argument("--no-think", action="store_true")
-    parser.add_argument("--effort", choices=EFFORTS, default="medium")
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--effort", choices=EFFORTS, default="high")
+    parser.add_argument("--max-tokens", type=int, default=32768)
+    parser.add_argument(
+        "--thinking-budget",
+        type=int,
+        metavar="N",
+        help="cap thinking tokens before closing the think block",
+    )
     parser.add_argument("--system")
     parser.add_argument(
         "--image",

@@ -1,10 +1,10 @@
 # Swift Agent
 
-A Claude Code subagent that runs local models on Apple Silicon. The `swift` agent uses [splash](https://github.com/incoai/splash), with PrismML's [Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) as its default model. It can also select other compatible models, including ukisai's [Swift 1.5](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27B-GGUF) and [Swift Bonsai 2](https://huggingface.co/ukisai/Swift-Bonsai-2-GGUF). The server starts itself on the first request.
+A Claude Code subagent that runs local models on Apple Silicon. The `swift` agent uses [splash](https://github.com/incoai/splash), with Unsloth's [Qwen4-35B-A3B GGUF (`UD-Q4_K_M`)](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) as its default model. It can also select other compatible models, including [Qwen4-35B-A3B MLX 4-bit](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit), PrismML's [Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF), and ukisai's [Swift 1.5](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27B-GGUF) and [Swift Bonsai 2](https://huggingface.co/ukisai/Swift-Bonsai-2-GGUF). The server starts itself on the first request.
 
 ## Quick start
 
-Requires Python 3 and splash. [splash requires an M3 or newer Mac with macOS 26.4 or later](https://github.com/incoai/splash#quick-start). The default model downloads about 7.3 GB on its first request; Swift 1.5 downloads about 17.4 GB.
+Requires Python 3 and splash 1.7.6 or later. [splash requires an M3 or newer Mac with macOS 26.4 or later](https://github.com/incoai/splash#quick-start); Qwen4-35B-A3B `UD-Q4_K_M` requires at least 24 GB of unified memory and downloads about 37 GB on its first request (weights, vision projector, and RadixArk's DFlash2 draft). Run the first request in a terminal so the initial download does not hit Claude Code's 10-minute Bash timeout. Ternary Bonsai 2.5 downloads about 12 GB total (7.3 GB weights) and Swift 1.5 downloads about 17.4 GB of weights.
 
 ```bash
 brew install python incoai/tap/splash
@@ -36,19 +36,19 @@ The subagent relays the task to `swift-ask` and returns the local model's answer
 | down | alive | Wait. Another caller is starting it. |
 | down | dead or missing | Remove the stale pidfile, start the server, wait. |
 
-An exclusive lock on the start path means concurrent callers produce one server. The launcher starts `splash serve --model "$SWIFT_MODEL" --port "$SWIFT_PORT" --no-webui` detached, using the defaults below when the variables are unset. Its pidfile identity check requires a `splash serve` command line that names the model. If the server dies while starting, `swift-ask` exits nonzero and prints the tail of the server log.
+An exclusive lock on the start path means concurrent callers produce one server. The launcher starts `splash serve --model "$SWIFT_MODEL" --port "$SWIFT_PORT" --no-webui` detached, using the defaults below when the variables are unset. Its pidfile identity check requires a `splash serve` command line that names the model and port. If the server dies while starting, `swift-ask` exits nonzero and prints the tail of the server log.
 
 ## Usage
 
 ```text
-swift-ask [--no-think] [--effort {max,xhigh,high,medium,low,minimal}] [--max-tokens N] [--system TEXT] [--image PATH ...] [PROMPT]
+swift-ask [--no-think] [--effort {max,xhigh,high,medium,low,minimal}] [--max-tokens N] [--thinking-budget N] [--system TEXT] [--image PATH ...] [PROMPT]
 swift-ask --status
 swift-ask --stop
 ```
 
-The prompt comes from stdin when no positional argument is given. Only the answer goes to stdout; timing and errors go to stderr. The model's thinking is dropped from the output. The default effort is `medium`, and the default token budget is 4096, including thinking.
+The prompt comes from stdin when no positional argument is given. Only the answer goes to stdout; timing and errors go to stderr. The model's thinking is dropped from the output. The default effort is `high` (Qwen4's standard reasoning level; Qwen4 takes `low`, `high`, and `xhigh`, and splash maps `medium` to `high`, `minimal` to `low`, and `max` to `xhigh`), and the default token budget is 32768, including thinking. `--thinking-budget N` caps thinking tokens before splash closes the think block so the model still writes its answer.
 
-`--image PATH` attaches an image file to the prompt, and it can be repeated. `swift-ask` reads each file before it starts the server and stops with an error when a file is missing or its extension is not an image type. splash loads the model's vision projector at start: Bonsai 2.5 and Swift 1.5 both have one. With the projector, an idle Bonsai 2.5 server allocated about 11.7 GB, against 10.3 GB without it.
+`--image PATH` attaches an image file to the prompt, and it can be repeated. `swift-ask` reads each file before it starts the server and stops with an error when a file is missing or its extension is not an image type. splash loads the model's vision projector at start: Qwen4-35B-A3B, Bonsai 2.5, and Swift 1.5 all have one. With the projector, an idle Bonsai 2.5 server allocated about 11.7 GB, against 10.3 GB without it.
 
 ```bash
 swift-ask --no-think --image invoice.png "What is the invoice number and the total due?"
@@ -59,7 +59,7 @@ A server started with `--language-only`, as earlier versions of this launcher di
 | Variable | Default | Purpose |
 |---|---|---|
 | `SWIFT_HOME` | `~/.local/share/swift` | Logs, pidfile, start lock. |
-| `SWIFT_MODEL` | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0` | The model splash serves, as `splash serve --model` takes it. |
+| `SWIFT_MODEL` | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | The model splash serves, as `splash serve --model` takes it. |
 | `SWIFT_PORT` | `8000` | Server port on `127.0.0.1`, splash's default. |
 
 The launcher checks `GET /ready`, reads the model id from `GET /v1/models`, and sends requests to `POST /v1/chat/completions` without streaming.
@@ -68,9 +68,17 @@ The launcher checks `GET /ready`, reads the model id from `GET /v1/models`, and 
 
 | Model | Agent and launcher | Selection |
 |---|---|---|
-| Ternary Bonsai 2.5 27B | `swift` / `swift-ask` | Default: `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0`. |
+| Qwen4-35B-A3B GGUF | `swift` / `swift-ask` | Default: `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`. |
+| Qwen4-35B-A3B MLX | `swift` / `swift-ask` | Set `SWIFT_MODEL=mlx-community/Qwen4-35B-A3B-4bit`. |
+| Ternary Bonsai 2.5 27B | `swift` / `swift-ask` | Set `SWIFT_MODEL=prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0`. |
 | Swift 1.5 | `swift` / `swift-ask` | Set `SWIFT_MODEL=ukisai/Swift-1.5-Qwen3.8-27B-GGUF:Q4_K_M`. |
 | Swift Bonsai 2 | `swift` / `swift-ask` | Set `SWIFT_MODEL=ukisai/Swift-Bonsai-2-GGUF:PQ2_0`. |
+
+### Qwen4-35B-A3B
+
+[Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) is Alibaba's 35B Mixture-of-Experts vision-language model (~3B active parameters per token) with a native 1M-token context window (1,048,576 tokens) and a Per-Layer Embedding (PLE) n-gram table. Splash 1.7.6 pairs it automatically with RadixArk's `RadixArk/Qwen4-35B-A3B-Dflash2` draft model and manages the PLE table, routed experts, and sparse KV cache automatically (`--ple-memory auto`, `--expert-memory auto`, `--sparse-kv-memory auto`).
+
+`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` is Splash 1.7.6's top suggested model (~37 GB total download, minimum 24 GB unified memory); `mlx-community/Qwen4-35B-A3B-4bit` is an alternative (~33 GB download). Qwen4's chat template supports `low`, `high`, and `xhigh` reasoning efforts (plus `--no-think`); `high` is Qwen4's default for general tasks.
 
 ### Ternary Bonsai 2.5 27B
 
@@ -130,7 +138,7 @@ That variant needs more disk and memory than the default. Use a distinct `SWIFT_
 
 Swift 1.5 uses ukisai's GGUF release because splash 1.3.1 stopped loading Splash packages ([incoai/splash#335](https://github.com/incoai/splash/pull/335)). The MLX release `ukisai/Swift-1.5-4bit-MLX` returned mixed-script output on splash 1.3.1, with or without `--disable-ane`, measured on an M5 Pro on 2026-10-13. This repository uses the GGUF release. Its weights are under the swift-open-license-1.0 carried by the model repository.
 
-The first start downloads the selected GGUF into the Hugging Face Hub cache, 7.3 GB for the default and 17.4 GB for Swift 1.5, so the ready wait is 30 minutes. Cached startup time varies with loading and Neural Engine calibration. With cached weights, Bonsai 2.5 reached Ready in 8 to 17 seconds and Swift 1.5 in 11 to 13 seconds on an M5 Pro on 2026-11-26. splash releases the weights after 10 idle minutes and reloads them on the next request.
+The first start downloads the selected model bundle into the Hugging Face Hub cache — about 37 GB for the default Qwen4-35B-A3B `UD-Q4_K_M` (weights, vision projector, and DFlash2 draft), about 12 GB total (7.3 GB weights) for Bonsai 2.5, and 17.4 GB of weights for Swift 1.5 — so the ready wait is 30 minutes. Cached startup time varies with loading and Neural Engine calibration. With cached weights, Bonsai 2.5 reached Ready in 8 to 17 seconds and Swift 1.5 in 11 to 13 seconds on an M5 Pro on 2026-11-26. splash releases the weights after 10 idle minutes and reloads them on the next request.
 
 ### Inference and switching validation
 
@@ -150,7 +158,7 @@ swift-ask --no-think --max-tokens 256 \
 
 The token cap intentionally truncates the prose for comparable output lengths. These measurements describe this short-prompt workload, not model quality or long-context performance. An earlier 98-token Swift 1.5 answer reached about 58 tok/s on a different prompt; that one-off result is not a directly comparable baseline.
 
-The Swift 1.5 launcher configuration was preserved: `Q4_K_M`, `--language-only --no-webui`, and the existing splash Neural Engine calibration (FFN share 0.38 for chunks of at least 520 rows). The launcher's defaults remain `medium` effort and 4096 tokens; the benchmark overrides apply only to its requests. Swift Bonsai 2 used the GPU FFN path because splash's Neural Engine split requires unrotated quantized projections. The test ended with Swift 1.5 running again.
+The Swift 1.5 launcher configuration was preserved for that run: `Q4_K_M`, `--language-only --no-webui`, and the existing splash Neural Engine calibration (FFN share 0.38 for chunks of at least 520 rows). Swift Bonsai 2 used the GPU FFN path because splash's Neural Engine split requires unrotated quantized projections. The test ended with Swift 1.5 running again.
 
 ## Structure
 
