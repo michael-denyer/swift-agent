@@ -3,12 +3,14 @@
 
 import argparse
 import base64
+import errno
 import fcntl
 import json
 import mimetypes
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -16,14 +18,44 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_PROMPT_BYTES = 10 * 1024 * 1024
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def validate_model(model):
+    if not model or not model.strip() or model.lstrip().startswith("-"):
+        raise SystemExit(
+            f"swift-ask: invalid SWIFT_MODEL {model!r}: must not be empty or start with '-'"
+        )
+    return model
+
+
+def parse_port(raw):
+    value = raw if raw else "8000"
+    try:
+        port = int(value)
+    except ValueError as error:
+        raise SystemExit(
+            f"swift-ask: invalid SWIFT_PORT {raw!r}: must be an integer in 1..65535"
+        ) from error
+    if not (1 <= port <= 65535):
+        raise SystemExit(
+            f"swift-ask: invalid SWIFT_PORT {port}: must be in 1..65535"
+        )
+    return port
+
+
 SWIFT_HOME = Path(os.environ.get("SWIFT_HOME") or Path.home() / ".local/share/swift")
-MODEL = os.environ.get("SWIFT_MODEL") or "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
-PORT = int(os.environ.get("SWIFT_PORT") or 8000)
+MODEL = validate_model(
+    os.environ.get("SWIFT_MODEL") or "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+)
+PORT = parse_port(os.environ.get("SWIFT_PORT"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
 PIDFILE = SWIFT_HOME / "server.pid"
 LOCKFILE = SWIFT_HOME / "start.lock"
 LOGFILE = SWIFT_HOME / "logs/server.log"
-SERVE_ARGS = ["--no-webui"]
+SERVE_ARGS = ["--host", "127.0.0.1", "--no-webui"]
 # The first start may download the model, about 36 GB for the default, so the
 # health wait is long. Later starts load from the Hugging Face cache.
 HEALTH_TIMEOUT = 3600.0
@@ -55,30 +87,89 @@ def health():
     from /v1/models, falling back to the configured model when that list is empty.
     """
     try:
-        with urllib.request.urlopen(f"{BASE_URL}/ready", timeout=2.0) as response:
+        with LOCAL_OPENER.open(f"{BASE_URL}/ready", timeout=2.0) as response:
             if response.status != 200:
                 return None
-        with urllib.request.urlopen(f"{BASE_URL}/v1/models", timeout=2.0) as response:
+        with LOCAL_OPENER.open(f"{BASE_URL}/v1/models", timeout=2.0) as response:
             data = json.load(response).get("data") or []
     except (OSError, ValueError):
         return None
     return data[0].get("id", MODEL) if data else MODEL
 
 
-def read_pid():
-    """Return whatever pid the pidfile holds, trusted for reporting only."""
+def ensure_private_dir(path):
+    """Create directory with 0o700 permissions and tighten existing mode."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+
+
+def open_private(path, mode):
+    """Open a regular file for writing/appending with 0o600 permissions."""
+    if mode == "a":
+        flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+    elif mode == "w":
+        flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
+    else:
+        raise ValueError(f"unsupported mode: {mode}")
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     try:
-        return int(PIDFILE.read_text())
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_pid():
+    """Return whatever positive pid the pidfile holds, trusted for reporting only."""
+    try:
+        pid = int(PIDFILE.read_text().strip())
     except (OSError, ValueError):
         return None
+    return pid if pid > 0 else None
+
+
+def _matches_server_command(command, model=None, port=None):
+    """Check whether a ps command line matches splash serve for this model and port."""
+    if model is None:
+        model = MODEL
+    if port is None:
+        port = PORT
+    tokens = command.strip().split()
+    if len(tokens) < 2:
+        return False
+    if os.path.basename(tokens[0]) != "splash" or tokens[1] != "serve":
+        return False
+    model_tokens = model.split()
+    model_ok = False
+    port_ok = False
+    i = 2
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--model" and i + len(model_tokens) < len(tokens):
+            model_ok = tokens[i + 1 : i + 1 + len(model_tokens)] == model_tokens
+            i += 1 + (len(model_tokens) if model_ok else 1)
+        elif tok.startswith("--model="):
+            model_ok = tok.split("=", 1)[1] == model
+            i += 1
+        elif tok == "--port" and i + 1 < len(tokens):
+            port_ok = tokens[i + 1] == str(port)
+            i += 2
+        elif tok.startswith("--port="):
+            port_ok = tok.split("=", 1)[1] == str(port)
+            i += 1
+        else:
+            i += 1
+    return model_ok and port_ok
 
 
 def server_pid():
     """Return the pidfile's pid only when that process really is our splash server.
 
     A pid outlives its process, so after a crash or a reboot the pidfile can name an
-    unrelated live process. Identity is a command line that runs splash serve with
-    this script's model.
+    unrelated live process. Identity requires a splash serve command line with this
+    script's exact model and port.
     """
     pid = read_pid()
     if pid is None:
@@ -89,10 +180,9 @@ def server_pid():
         text=True,
         check=False,
     )
-    command = probe.stdout
-    return (
-        pid if "splash" in command and "serve" in command and MODEL in command else None
-    )
+    if probe.returncode != 0:
+        return None
+    return pid if _matches_server_command(probe.stdout, MODEL, PORT) else None
 
 
 def server_still_named():
@@ -102,19 +192,22 @@ def server_still_named():
 
 def spawn():
     """Start splash serve detached and return a callable reporting it still runs."""
+    model = validate_model(MODEL)
     splash = shutil.which("splash")
     if splash is None:
         die("splash is not installed, run: brew install incoai/tap/splash")
-    LOGFILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOGFILE, "a") as log:
+    ensure_private_dir(SWIFT_HOME)
+    ensure_private_dir(LOGFILE.parent)
+    with open_private(LOGFILE, "a") as log:
         child = subprocess.Popen(
-            [splash, "serve", "--model", MODEL, "--port", str(PORT), *SERVE_ARGS],
+            [splash, "serve", "--model", model, "--port", str(PORT), *SERVE_ARGS],
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    PIDFILE.write_text(str(child.pid))
+    with open_private(PIDFILE, "w") as pidfile:
+        pidfile.write(str(child.pid))
     return lambda: child.poll() is None
 
 
@@ -147,8 +240,8 @@ def ensure_running():
     if model:
         return model
 
-    SWIFT_HOME.mkdir(parents=True, exist_ok=True)
-    with open(LOCKFILE, "w") as lock:
+    ensure_private_dir(SWIFT_HOME)
+    with open_private(LOCKFILE, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         model = health()
         if model:
@@ -161,15 +254,81 @@ def ensure_running():
     return wait_for_health(alive, HEALTH_TIMEOUT)
 
 
+def read_prompt_file(path):
+    """Read UTF-8 prompt text from a regular, non-symlink file."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            raise SystemExit(
+                f"swift-ask: refusing symlink for --prompt-file: {path}"
+            ) from error
+        raise SystemExit(f"swift-ask: cannot read {path}: {error}") from error
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(
+                f"swift-ask: --prompt-file must be a regular file: {path}"
+            )
+        if st.st_size > MAX_PROMPT_BYTES:
+            raise SystemExit(
+                f"swift-ask: --prompt-file exceeds {MAX_PROMPT_BYTES // (1024 * 1024)} MiB limit: {path}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(MAX_PROMPT_BYTES + 1)
+    except OSError as error:
+        raise SystemExit(f"swift-ask: cannot read {path}: {error}") from error
+    finally:
+        if fd != -1:
+            os.close(fd)
+    if len(data) > MAX_PROMPT_BYTES:
+        raise SystemExit(
+            f"swift-ask: --prompt-file exceeds {MAX_PROMPT_BYTES // (1024 * 1024)} MiB limit: {path}"
+        )
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise SystemExit(
+            f"swift-ask: --prompt-file is not valid UTF-8: {path}: {error}"
+        ) from error
+
+
 def image_part(path):
     """Return an OpenAI image_url content part holding the file as a data URL."""
     mime, _ = mimetypes.guess_type(path)
     if not mime or not mime.startswith("image/"):
         raise SystemExit(f"swift-ask: {path} is not an image file this launcher recognises")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        data = Path(path).read_bytes()
+        fd = os.open(path, flags)
     except OSError as error:
         raise SystemExit(f"swift-ask: cannot read {path}: {error}") from error
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"swift-ask: {path} is not a regular file")
+        if st.st_size > MAX_IMAGE_BYTES:
+            raise SystemExit(
+                f"swift-ask: {path} exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB image limit"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(MAX_IMAGE_BYTES + 1)
+    except OSError as error:
+        raise SystemExit(f"swift-ask: cannot read {path}: {error}") from error
+    finally:
+        if fd != -1:
+            os.close(fd)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise SystemExit(
+            f"swift-ask: {path} exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB image limit"
+        )
     url = f"data:{mime};base64,{base64.b64encode(data).decode()}"
     return {"type": "image_url", "image_url": {"url": url}}
 
@@ -197,7 +356,7 @@ def ask(model, prompt, system, effort, max_tokens, image_parts=()):
     )
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        with LOCAL_OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
             return json.load(response), time.monotonic() - started
     except urllib.error.HTTPError as error:
         detail = error.read().decode(errors="replace").strip()
@@ -269,6 +428,11 @@ def ask_once_restarting(prompt, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompt", nargs="?", help="prompt text, or stdin when absent")
+    parser.add_argument(
+        "--prompt-file",
+        metavar="PATH",
+        help="read prompt text from a regular, non-symlink file",
+    )
     parser.add_argument("--no-think", action="store_true")
     parser.add_argument("--effort", choices=EFFORTS, default="medium")
     parser.add_argument("--max-tokens", type=int, default=4096)
@@ -289,9 +453,21 @@ def main():
     if args.stop:
         return stop()
 
-    prompt = (args.prompt if args.prompt is not None else sys.stdin.read()).strip()
+    if args.prompt is not None and args.prompt_file is not None:
+        parser.error("cannot pass both a positional prompt and --prompt-file")
+
+    if args.prompt_file is not None:
+        prompt = read_prompt_file(args.prompt_file).strip()
+    elif args.prompt is not None:
+        prompt = args.prompt.strip()
+    else:
+        prompt = sys.stdin.read().strip()
+
     if not prompt:
-        print("swift-ask: no prompt on the command line or stdin", file=sys.stderr)
+        print(
+            "swift-ask: no prompt on the command line, --prompt-file, or stdin",
+            file=sys.stderr,
+        )
         return 2
 
     payload, elapsed = ask_once_restarting(prompt, args)
