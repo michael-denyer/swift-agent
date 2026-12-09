@@ -4,7 +4,7 @@ A Claude Code subagent that runs local models on Apple Silicon. The `swift` agen
 
 ## Quick start
 
-Requires Python 3 and splash 1.7.6 or later. [splash requires an M3 or newer Mac with macOS 26.4 or later](https://github.com/incoai/splash#quick-start); Qwen4-35B-A3B `UD-Q4_K_M` requires at least 24 GB of unified memory and downloads about 37 GB on its first request (weights, vision projector, and RadixArk's DFlash2 draft). Run the first request in a terminal so the initial download does not hit Claude Code's 10-minute Bash timeout. Ternary Bonsai 2.5 downloads about 12 GB total (7.3 GB weights) and Swift 1.5 downloads about 17.4 GB of weights.
+Requires Python 3 and splash 1.7.6 or later. [splash requires an M3 or newer Mac with macOS 26.4 or later](https://github.com/incoai/splash#quick-start); Qwen4-35B-A3B `UD-Q4_K_M` requires at least 24 GB of unified memory and downloads about 37 GB on its first request (weights, vision projector, and the DFlash2 draft: Inco's as of splash 1.8.0, RadixArk's before). Run the first request in a terminal so the initial download does not hit Claude Code's 10-minute Bash timeout. Ternary Bonsai 2.5 downloads about 12 GB total (7.3 GB weights) and Swift 1.5 downloads about 17.4 GB of weights.
 
 ```bash
 brew install python incoai/tap/splash
@@ -61,7 +61,7 @@ A server started with `--language-only`, as earlier versions of this launcher di
 | `SWIFT_HOME` | `~/.local/share/swift` | Logs, pidfile, start lock. |
 | `SWIFT_MODEL` | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | The model splash serves, as `splash serve --model` takes it. |
 | `SWIFT_PORT` | `8000` | Server port on `127.0.0.1`, splash's default. |
-| `SWIFT_SERVE_ARGS` | *(unset)* | Extra shell-quoted flags appended to `splash serve`, e.g. `--ple-memory off --idle-release 30m --offline` on 64 GB+ Macs once weights are cached. |
+| `SWIFT_SERVE_ARGS` | *(unset)* | Extra shell-quoted flags appended to `splash serve`, e.g. `--ple-memory off --idle-release 30m --offline` on 64 GB+ Macs once weights are cached. `--offline` also stops splash from fetching new drafts and model revisions; see [Keeping Qwen4 current](#keeping-qwen4-current). |
 
 The launcher checks `GET /ready`, reads the model id from `GET /v1/models`, and sends requests to `POST /v1/chat/completions` without streaming.
 
@@ -77,9 +77,34 @@ The launcher checks `GET /ready`, reads the model id from `GET /v1/models`, and 
 
 ### Qwen4-35B-A3B
 
-[Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) is Alibaba's 35B Mixture-of-Experts vision-language model (~3B active parameters per token) with a native 1M-token context window (1,048,576 tokens) and a Per-Layer Embedding (PLE) n-gram table. Splash 1.7.6 pairs it automatically with RadixArk's `RadixArk/Qwen4-35B-A3B-Dflash2` draft model and manages the PLE table, routed experts, and sparse KV cache automatically (`--ple-memory auto`, `--expert-memory auto`, `--sparse-kv-memory auto`).
+[Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) is Alibaba's 35B Mixture-of-Experts vision-language model (~3B active parameters per token) with a native 1M-token context window (1,048,576 tokens) and a Per-Layer Embedding (PLE) n-gram table. As of splash 1.8.0 the default draft is Inco's `incoai/Qwen4-35B-A3B-DFlash2` (0.79 GB, fine-tuned from RadixArk's draft on long contexts); before that it was `RadixArk/Qwen4-35B-A3B-Dflash2`. Splash pairs it automatically and manages the PLE table, routed experts, and sparse KV cache automatically (`--ple-memory auto`, `--expert-memory auto`, `--sparse-kv-memory auto`).
 
 `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` is Splash 1.7.6's top suggested model (~37 GB total download, minimum 24 GB unified memory); `mlx-community/Qwen4-35B-A3B-4bit` is an alternative (~33 GB download). Qwen4's chat template supports `low`, `high`, and `xhigh` reasoning efforts (plus `--no-think`); `high` is Qwen4's default for general tasks.
+
+Measured with splash 1.8.0 on an M5 Pro (20 GPU cores, 64 GB) on 2026-12-09, with `--ple-memory off --idle-release 30m --offline`, thinking off, and requests sent with `temperature: 0`. The prompts were six short ones (prose, code, JSON, a file edit, math, SQL; 62 to 515 tokens long, output capped at 512 tokens) and two long ones (8.9K and 36K tokens of Python standard-library source). Each prompt began with a tag unique to its pass, and `cached_tokens` was 0 in all 252 requests. The math prompt stopped before the cap in 9 of the 198 measured requests (463 to 509 tokens). Medians over three server starts, with 9 requests per short prompt and 6 per long one:
+
+| | `UD-Q4_K_M` with Inco's draft |
+|---|---:|
+| Decode: prose / code / JSON | 104 / 164 / 165 tok/s |
+| Decode: file edit / math / SQL | 161 / 186 / 153 tok/s |
+| Decode after an 8.9K / 36K-token prompt | 179 / 178 tok/s |
+| Cold prefill, 8.9K / 36K tokens | 1,891 / 2,024 tok/s |
+| Time to first token, 8.9K / 36K tokens | 4.7 s / 17.8 s |
+| Ready with cached weights, five starts | about 7 to 17 s (20 s on the first start after the update) |
+
+Within one decode cell the slowest request was up to 20% below the median (prose, 83 to 109 tok/s). The spread was wider on the 36K prompt: its slowest cold prefill was 1,500 tok/s (26% below the median) and its slowest time to first token was 24.0 s (35% above). Three identical `temperature: 0` requests on one server returned three different texts, so the runs were not repeatable and the decode rates mix engine speed with differences in the text generated.
+
+Against splash 1.7.7 (the copy inside Splash.app, whose engine is a different binary from 1.8.0's) with RadixArk's draft, on the same weights and flags, decode speed showed no clear difference. The runs were in rotated order over three rounds. The paired ratio of 1.8.0 with Inco's draft to 1.7.7 had a median of 1.05 on short prompts (range 0.80 to 1.19) and 1.05 on long ones (0.91 to 1.22), but the ratio of mean decode rates in each round, on short prompts, was 0.97, 1.08 and 1.07. The 1.8.0 engine with RadixArk's draft against 1.7.7 had a median of 1.02 (0.75 to 1.19), and the per-round ratio was 0.86, 1.04 and 1.07. Inco's draft against RadixArk's on 1.8.0 had a median of 1.05 on short prompts (0.89 to 1.34), and the per-round ratio was 1.13, 1.03 and 1.00. Tokens per cycle with Inco's draft against RadixArk's on 1.8.0 were 4.9 against 4.7 on short prompts and 5.8 against 5.4 on long ones. One arm's mean moved by up to 32% between rounds (123, 150 and 162 tok/s for 1.8.0 with RadixArk's draft), more than any of these gaps. Left alone, the 1.7.7 copy loaded Inco's draft once it was cached, so RadixArk's was pinned with `--draft-model`. The release notes' 16.5% (replayed agent turns, 1.7.8, a 48 GB M5 Pro) was not reproduced with these prompts, and this test cannot say whether it holds for theirs. Prefill and time to first token showed no consistent difference between versions.
+
+### Keeping Qwen4 current
+
+`--offline` stops splash from contacting the Hugging Face Hub, so a server started with it never picks up a new draft or a new Unsloth revision. After upgrading splash, or when Unsloth publishes a new revision, run one start without `--offline` on a spare port, and press Ctrl+C once it prints Ready:
+
+```bash
+splash serve --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M --ple-memory off --port 8123
+```
+
+splash reuses the unchanged tensors of the cached file. On 2026-12-09 it fetched 0.61 GB to update `UD-Q4_K_M` shard 1 (23.66 GB) after Unsloth replaced the model's MTP layer, plus 0.79 GB for Inco's draft. The previous revision's files stay in the Hugging Face cache; here that was about 22 GiB until the old shard was deleted.
 
 ### Ternary Bonsai 2.5 27B
 
