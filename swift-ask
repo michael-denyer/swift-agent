@@ -3,14 +3,19 @@
 
 import argparse
 import base64
+import contextlib
+import ctypes
+import ctypes.util
 import errno
 import fcntl
 import json
 import mimetypes
 import os
+import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -20,7 +25,24 @@ from pathlib import Path
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_PROMPT_BYTES = 10 * 1024 * 1024
-LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect refused: {msg}",
+            headers,
+            fp,
+        )
+
+
+LOCAL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+_LIBC = None
 
 
 def validate_model(model):
@@ -66,9 +88,12 @@ EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal")
 
 def log_tail(count=30):
     try:
-        return "".join(LOGFILE.read_text(errors="replace").splitlines(True)[-count:])
+        text = _read_private_text(LOGFILE.name, subdir=LOGFILE.parent.name)
     except OSError:
         return ""
+    if not text:
+        return ""
+    return "".join(text.splitlines(True)[-count:])
 
 
 def die(message):
@@ -92,28 +117,111 @@ def health():
                 return None
         with LOCAL_OPENER.open(f"{BASE_URL}/v1/models", timeout=2.0) as response:
             data = json.load(response).get("data") or []
+    except urllib.error.HTTPError as error:
+        error.close()
+        return None
     except (OSError, ValueError):
         return None
     return data[0].get("id", MODEL) if data else MODEL
 
 
-def ensure_private_dir(path):
-    """Create directory with 0o700 permissions and tighten existing mode."""
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path, 0o700)
+def _open_existing_private_dir_fd(path, *, dir_fd=None):
+    """Open an existing owned directory without following symlinks."""
+    target = os.fspath(path)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(target, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, f"not a directory: {target}", target)
+        if st.st_uid != os.getuid():
+            raise PermissionError(
+                errno.EPERM,
+                f"refusing state directory not owned by current user: {target}",
+                target,
+            )
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
-def open_private(path, mode):
-    """Open a regular file for writing/appending with 0o600 permissions."""
+def _open_private_dir_fd(path, *, dir_fd=None):
+    """Create if needed, open with O_DIRECTORY|O_NOFOLLOW, verify owner, fchmod 0o700."""
+    if dir_fd is None:
+        path_obj = Path(path)
+        path_obj.parent.mkdir(parents=True, exist_ok=True)
+        target = os.fspath(path_obj)
+        try:
+            os.mkdir(target, 0o700)
+        except FileExistsError:
+            pass
+    else:
+        target = os.fspath(path)
+        try:
+            os.mkdir(target, 0o700, dir_fd=dir_fd)
+        except FileExistsError:
+            pass
+    fd = _open_existing_private_dir_fd(target, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, 0o700)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def open_private_dir(path, *, dir_fd=None):
+    """Ensure a private 0o700 directory without following symlinks and yield its fd."""
+    fd = _open_private_dir_fd(path, dir_fd=dir_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def ensure_private_dir(path, *, dir_fd=None):
+    """Create directory with 0o700 permissions without following symlinks."""
+    with open_private_dir(path, dir_fd=dir_fd):
+        pass
+
+
+def open_private(path, mode, *, dir_fd=None):
+    """Open a regular file for writing/appending with 0o600 permissions without following symlinks."""
     if mode == "a":
         flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
     elif mode == "w":
         flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
     else:
         raise ValueError(f"unsupported mode: {mode}")
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
+    flags |= os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+
+    own_dir_fd = False
+    if dir_fd is None:
+        path_obj = Path(path)
+        dir_fd = _open_private_dir_fd(path_obj.parent)
+        own_dir_fd = True
+        name = path_obj.name
+    else:
+        name = os.fspath(path)
+
     try:
+        fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    finally:
+        if own_dir_fd:
+            os.close(dir_fd)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {name}", name)
+        if st.st_uid != os.getuid():
+            raise PermissionError(
+                errno.EPERM,
+                f"refusing state file not owned by current user: {name}",
+                name,
+            )
         os.fchmod(fd, 0o600)
         return os.fdopen(fd, mode)
     except BaseException:
@@ -121,43 +229,234 @@ def open_private(path, mode):
         raise
 
 
+def _read_private_text(name, *, subdir=None):
+    """Read a regular owned state file inside SWIFT_HOME without following symlinks."""
+    home_fd = _open_existing_private_dir_fd(SWIFT_HOME)
+    try:
+        parent_fd = (
+            _open_existing_private_dir_fd(subdir, dir_fd=home_fd)
+            if subdir is not None
+            else home_fd
+        )
+        try:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(name, flags, dir_fd=parent_fd)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                    return None
+                with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                    fd = -1
+                    return fh.read()
+            finally:
+                if fd != -1:
+                    os.close(fd)
+        finally:
+            if parent_fd != home_fd:
+                os.close(parent_fd)
+    finally:
+        os.close(home_fd)
+
+
+def _unlink_pidfile(home_fd=None):
+    """Remove PIDFILE inside SWIFT_HOME without following symlinks."""
+    own_fd = False
+    if home_fd is None:
+        try:
+            home_fd = _open_existing_private_dir_fd(SWIFT_HOME)
+        except OSError:
+            return
+        own_fd = True
+    try:
+        try:
+            os.unlink(PIDFILE.name, dir_fd=home_fd)
+        except FileNotFoundError:
+            pass
+    finally:
+        if own_fd:
+            os.close(home_fd)
+
+
 def read_pid():
     """Return whatever positive pid the pidfile holds, trusted for reporting only."""
     try:
-        pid = int(PIDFILE.read_text().strip())
+        text = _read_private_text(PIDFILE.name)
+        if text is None:
+            return None
+        pid = int(text.strip())
     except (OSError, ValueError):
         return None
     return pid if pid > 0 else None
 
 
+def _get_libc():
+    global _LIBC
+    if _LIBC is None:
+        path = ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib"
+        _LIBC = ctypes.CDLL(path, use_errno=True)
+    return _LIBC
+
+
+def _parse_darwin_procargs2(raw):
+    """Parse a macOS KERN_PROCARGS2 buffer into an argv list."""
+    if len(raw) < 4:
+        return None
+    argc = struct.unpack_from("=i", raw, 0)[0]
+    if argc <= 0:
+        return None
+    exec_end = raw.find(b"\x00", 4)
+    if exec_end == -1:
+        return None
+    pos = exec_end
+    while pos < len(raw) and raw[pos] == 0:
+        pos += 1
+    argv = []
+    for _ in range(argc):
+        end = raw.find(b"\x00", pos)
+        if end == -1:
+            return None
+        argv.append(raw[pos:end].decode("utf-8", errors="surrogateescape"))
+        pos = end + 1
+    return argv
+
+
+def _darwin_process_argv(pid):
+    """Read the exact NUL-delimited argv for pid via macOS sysctl KERN_PROCARGS2."""
+    libc = _get_libc()
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN=1, KERN_PROCARGS2=49
+    for _ in range(2):
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+            return None
+        if size.value <= 4:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0:
+            return _parse_darwin_procargs2(buf.raw[: size.value])
+        if ctypes.get_errno() != errno.ENOMEM:
+            return None
+    return None
+
+
+def _linux_process_argv(pid):
+    """Read the exact NUL-delimited argv for pid from /proc/<pid>/cmdline."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.endswith(b"\x00"):
+        raw = raw[:-1]
+    return [part.decode("utf-8", errors="surrogateescape") for part in raw.split(b"\x00")]
+
+
+def _process_argv(pid):
+    """Return the exact argv list for a live process, or None when unavailable."""
+    if sys.platform == "darwin":
+        return _darwin_process_argv(pid)
+    if sys.platform.startswith("linux"):
+        return _linux_process_argv(pid)
+    probe = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "command="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        return None
+    tokens = probe.stdout.strip().split()
+    return tokens or None
+
+
+def _is_python_executable(token):
+    base = os.path.basename(token).lower()
+    if base == "python":
+        return True
+    if not base.startswith("python"):
+        return False
+    return bool(re.fullmatch(r"\d+(\.\d+)*", base[len("python") :]))
+
+
+def _server_option_start(tokens):
+    """Return the index where Splash serve options start, or None if not Splash."""
+    if not tokens:
+        return None
+    if os.path.basename(tokens[0]) == "splash":
+        return 2 if len(tokens) >= 2 and tokens[1] == "serve" else None
+    if not _is_python_executable(tokens[0]):
+        return None
+
+    # Skip Python interpreter flags before launcher.py serve or -m server.server.
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-W", "-X"):
+            i += 2
+            continue
+        if tok == "-m":
+            if i + 1 < len(tokens) and tokens[i + 1] == "server.server":
+                return i + 2
+            return None
+        if tok == "-mserver.server":
+            return i + 1
+        if tok.startswith("-") and tok not in ("-", "--"):
+            if tok.startswith(("-W", "-X")) or all(
+                ch in "BEIOPSVbdiqsuv" for ch in tok[1:]
+            ):
+                i += 1
+                continue
+            return None
+        break
+
+    if (
+        i + 1 < len(tokens)
+        and os.path.basename(tokens[i]) == "launcher.py"
+        and tokens[i + 1] == "serve"
+    ):
+        return i + 2
+    return None
+
+
 def _matches_server_command(command, model=None, port=None):
-    """Check whether a ps command line matches splash serve for this model and port."""
+    """Check whether an argv sequence or command line matches Splash serve for model and port."""
     if model is None:
         model = MODEL
     if port is None:
         port = PORT
-    tokens = command.strip().split()
-    if len(tokens) < 2:
+    from_str = isinstance(command, str)
+    tokens = command.strip().split() if from_str else list(command)
+    start = _server_option_start(tokens)
+    if start is None:
         return False
-    if os.path.basename(tokens[0]) != "splash" or tokens[1] != "serve":
-        return False
-    model_tokens = model.split()
+    model_tokens = model.split() if from_str else [model]
+    port_str = str(port)
     model_ok = False
     port_ok = False
-    i = 2
+    i = start
     while i < len(tokens):
         tok = tokens[i]
-        if tok == "--model" and i + len(model_tokens) < len(tokens):
-            model_ok = tokens[i + 1 : i + 1 + len(model_tokens)] == model_tokens
-            i += 1 + (len(model_tokens) if model_ok else 1)
+        if tok == "--":
+            break
+        if tok == "--model":
+            if i + len(model_tokens) < len(tokens):
+                model_ok = tokens[i + 1 : i + 1 + len(model_tokens)] == model_tokens
+                i += 1 + (len(model_tokens) if model_ok else 1)
+            else:
+                model_ok = False
+                break
         elif tok.startswith("--model="):
             model_ok = tok.split("=", 1)[1] == model
             i += 1
-        elif tok == "--port" and i + 1 < len(tokens):
-            port_ok = tokens[i + 1] == str(port)
-            i += 2
+        elif tok == "--port":
+            if i + 1 < len(tokens):
+                port_ok = tokens[i + 1] == port_str
+                i += 2
+            else:
+                port_ok = False
+                break
         elif tok.startswith("--port="):
-            port_ok = tok.split("=", 1)[1] == str(port)
+            port_ok = tok.split("=", 1)[1] == port_str
             i += 1
         else:
             i += 1
@@ -168,21 +467,16 @@ def server_pid():
     """Return the pidfile's pid only when that process really is our splash server.
 
     A pid outlives its process, so after a crash or a reboot the pidfile can name an
-    unrelated live process. Identity requires a splash serve command line with this
-    script's exact model and port.
+    unrelated live process. Identity requires a recognized Splash serve entry point
+    with this script's exact model and port.
     """
     pid = read_pid()
     if pid is None:
         return None
-    probe = subprocess.run(
-        ["ps", "-p", str(pid), "-o", "command="],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if probe.returncode != 0:
+    argv = _process_argv(pid)
+    if not argv:
         return None
-    return pid if _matches_server_command(probe.stdout, MODEL, PORT) else None
+    return pid if _matches_server_command(argv, MODEL, PORT) else None
 
 
 def server_still_named():
@@ -190,24 +484,28 @@ def server_still_named():
     return server_pid() is not None
 
 
-def spawn():
+def spawn(home_fd=None):
     """Start splash serve detached and return a callable reporting it still runs."""
     model = validate_model(MODEL)
     splash = shutil.which("splash")
     if splash is None:
         die("splash is not installed, run: brew install incoai/tap/splash")
-    ensure_private_dir(SWIFT_HOME)
-    ensure_private_dir(LOGFILE.parent)
-    with open_private(LOGFILE, "a") as log:
-        child = subprocess.Popen(
-            [splash, "serve", "--model", model, "--port", str(PORT), *SERVE_ARGS],
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+    with contextlib.ExitStack() as stack:
+        if home_fd is None:
+            home_fd = stack.enter_context(open_private_dir(SWIFT_HOME))
+        logs_fd = stack.enter_context(
+            open_private_dir(LOGFILE.parent.name, dir_fd=home_fd)
         )
-    with open_private(PIDFILE, "w") as pidfile:
-        pidfile.write(str(child.pid))
+        with open_private(LOGFILE.name, "a", dir_fd=logs_fd) as log:
+            child = subprocess.Popen(
+                [splash, "serve", "--model", model, "--port", str(PORT), *SERVE_ARGS],
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        with open_private(PIDFILE.name, "w", dir_fd=home_fd) as pidfile:
+            pidfile.write(str(child.pid))
     return lambda: child.poll() is None
 
 
@@ -240,17 +538,17 @@ def ensure_running():
     if model:
         return model
 
-    ensure_private_dir(SWIFT_HOME)
-    with open_private(LOCKFILE, "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        model = health()
-        if model:
-            return model
-        if server_pid() is not None:
-            alive = server_still_named
-        else:
-            PIDFILE.unlink(missing_ok=True)
-            alive = spawn()
+    with open_private_dir(SWIFT_HOME) as home_fd:
+        with open_private(LOCKFILE.name, "a", dir_fd=home_fd) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            model = health()
+            if model:
+                return model
+            if server_pid() is not None:
+                alive = server_still_named
+            else:
+                _unlink_pidfile(home_fd=home_fd)
+                alive = spawn(home_fd=home_fd)
     return wait_for_health(alive, HEALTH_TIMEOUT)
 
 
@@ -359,7 +657,10 @@ def ask(model, prompt, system, effort, max_tokens, image_parts=()):
         with LOCAL_OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
             return json.load(response), time.monotonic() - started
     except urllib.error.HTTPError as error:
-        detail = error.read().decode(errors="replace").strip()
+        try:
+            detail = error.read().decode(errors="replace").strip()
+        finally:
+            error.close()
         die(f"the server returned HTTP {error.code}: {detail}")
 
 
@@ -378,7 +679,7 @@ def stop():
     pid = server_pid()
     if pid is None:
         stale = read_pid()
-        PIDFILE.unlink(missing_ok=True)
+        _unlink_pidfile()
         model = health()
         if model:
             print(
@@ -400,7 +701,7 @@ def stop():
         time.sleep(0.2)
     else:
         os.killpg(pid, signal.SIGKILL)
-    PIDFILE.unlink(missing_ok=True)
+    _unlink_pidfile()
     print(f"swift-ask: stopped pid {pid}", file=sys.stderr)
     return 0
 

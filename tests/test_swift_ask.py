@@ -1,15 +1,19 @@
 """Unit and security tests for swift-ask."""
 
+import contextlib
 import http.server
+import io
 import json
 import os
 import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -34,7 +38,17 @@ def load_swift_ask(env_overrides=None):
 def run_cli(args, env_overrides=None, stdin_text=None):
     """Run swift-ask as a subprocess with clean optional environment overrides."""
     env = os.environ.copy()
-    for key in ("SWIFT_HOME", "SWIFT_MODEL", "SWIFT_PORT", "HTTP_PROXY", "http_proxy"):
+    for key in (
+        "SWIFT_HOME",
+        "SWIFT_MODEL",
+        "SWIFT_PORT",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
         env.pop(key, None)
     if env_overrides:
         env.update(env_overrides)
@@ -191,6 +205,8 @@ class LoopbackProxyBypassTests(unittest.TestCase):
                         "http_proxy": proxy_url,
                         "ALL_PROXY": proxy_url,
                         "all_proxy": proxy_url,
+                        "NO_PROXY": "example.invalid",
+                        "no_proxy": "example.invalid",
                     },
                 )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -202,6 +218,82 @@ class LoopbackProxyBypassTests(unittest.TestCase):
             splash_srv.server_close()
             proxy_srv.shutdown()
             proxy_srv.server_close()
+
+    def test_local_opener_rejects_redirects_without_following(self):
+        trap_hits = []
+
+        class TrapTargetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self):
+                trap_hits.append(("GET", self.path))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def do_POST(self):
+                trap_hits.append(("POST", self.path))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        trap_srv = _ThreadingHTTPServer(("127.0.0.1", 0), TrapTargetHandler)
+        trap_url = f"http://127.0.0.1:{trap_srv.server_address[1]}/exfil"
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def _send_redirect(self, code):
+                self.send_response(code)
+                self.send_header("Location", trap_url)
+                self.end_headers()
+
+            def do_GET(self):
+                self._send_redirect(302)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self._send_redirect(307)
+
+        redirect_srv = _ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        t1 = threading.Thread(target=trap_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=redirect_srv.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            redirect_port = redirect_srv.server_address[1]
+            with tempfile.TemporaryDirectory() as tmp:
+                mod = load_swift_ask(
+                    {"SWIFT_HOME": tmp, "SWIFT_PORT": str(redirect_port)}
+                )
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    mod.LOCAL_OPENER.open(
+                        f"http://127.0.0.1:{redirect_port}/ready", timeout=2.0
+                    )
+                self.assertEqual(ctx.exception.code, 302)
+                ctx.exception.close()
+
+                self.assertIsNone(mod.health())
+
+                stderr_buf = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(stderr_buf),
+                    self.assertRaises(SystemExit),
+                ):
+                    mod.ask("test-model", "hello", None, "none", 32)
+                self.assertIn("HTTP 307", stderr_buf.getvalue())
+
+            self.assertEqual(trap_hits, [])
+        finally:
+            redirect_srv.shutdown()
+            redirect_srv.server_close()
+            trap_srv.shutdown()
+            trap_srv.server_close()
 
 
 class ValidationTests(unittest.TestCase):
@@ -350,13 +442,101 @@ class PermissionsAndProcessIdentityTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 mod.open_private(link, "a")
 
-    def test_server_command_matching_is_exact(self):
+            fifo = Path(tmp) / "pipe.log"
+            os.mkfifo(fifo)
+            with self.assertRaises(OSError):
+                mod.open_private(fifo, "a")
+
+    def test_symlinked_swift_home_and_logs_are_rejected_without_chmod(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target-dir"
+            target.mkdir(mode=0o755)
+            os.chmod(target, 0o755)
+
+            symlink_home = Path(tmp) / "swift-home-link"
+            symlink_home.symlink_to(target)
+            mod = load_swift_ask({"SWIFT_HOME": str(symlink_home), "SWIFT_PORT": "18124"})
+
+            with self.assertRaises(OSError):
+                mod.ensure_private_dir(symlink_home)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+            self.assertEqual(list(target.iterdir()), [])
+
+            with (
+                mock.patch.object(mod, "health", return_value=None),
+                mock.patch.object(mod.subprocess, "Popen") as mock_popen,
+            ):
+                with self.assertRaises(OSError):
+                    mod.ensure_running()
+                mock_popen.assert_not_called()
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+            self.assertEqual(list(target.iterdir()), [])
+
+            # Real SWIFT_HOME, but symlinked logs subdirectory.
+            real_home = Path(tmp) / "real-home"
+            real_home.mkdir(mode=0o700)
+            (real_home / "logs").symlink_to(target)
+            mod2 = load_swift_ask({"SWIFT_HOME": str(real_home), "SWIFT_PORT": "18125"})
+            with (
+                mock.patch.object(mod2.shutil, "which", return_value="/usr/bin/splash"),
+                mock.patch.object(mod2.subprocess, "Popen") as mock_popen2,
+            ):
+                with self.assertRaises(OSError):
+                    mod2.spawn()
+                mock_popen2.assert_not_called()
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+            self.assertEqual(list(target.iterdir()), [])
+
+    def test_ensure_private_dir_rejects_foreign_owner_without_fchmod(self):
+        mod = load_swift_ask()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "owned"
+            state_dir.mkdir(mode=0o755)
+            real_stat = os.stat(state_dir)
+            fake_stat = mock.Mock(st_mode=real_stat.st_mode, st_uid=os.getuid() + 1)
+            with (
+                mock.patch.object(mod.os, "fstat", return_value=fake_stat),
+                mock.patch.object(mod.os, "fchmod") as mock_fchmod,
+            ):
+                with self.assertRaises(PermissionError):
+                    mod.ensure_private_dir(state_dir)
+                mock_fchmod.assert_not_called()
+
+    def test_read_pid_ignores_symlinked_swift_home_and_pidfile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "real-home"
+            target.mkdir(mode=0o700)
+            (target / "server.pid").write_text("12345", encoding="utf-8")
+
+            link_home = Path(tmp) / "link-home"
+            link_home.symlink_to(target)
+            mod_link = load_swift_ask({"SWIFT_HOME": str(link_home)})
+            self.assertIsNone(mod_link.read_pid())
+
+            pid_link_home = Path(tmp) / "pid-link-home"
+            pid_link_home.mkdir(mode=0o700)
+            (pid_link_home / "server.pid").symlink_to(target / "server.pid")
+            mod_pid_link = load_swift_ask({"SWIFT_HOME": str(pid_link_home)})
+            self.assertIsNone(mod_pid_link.read_pid())
+
+    def test_server_command_matching_is_exact_across_all_splash_forms(self):
         mod = load_swift_ask(
             {"SWIFT_MODEL": "org/model:Q4", "SWIFT_PORT": "8123"}
         )
+        # Form 1: direct splash serve binary
         self.assertTrue(
             mod._matches_server_command(
-                "/opt/homebrew/bin/splash serve --model org/model:Q4 --port 8123 --host 127.0.0.1 --no-webui"
+                [
+                    "/opt/homebrew/bin/splash",
+                    "serve",
+                    "--model",
+                    "org/model:Q4",
+                    "--port",
+                    "8123",
+                    "--host",
+                    "127.0.0.1",
+                    "--no-webui",
+                ]
             )
         )
         self.assertTrue(
@@ -364,16 +544,214 @@ class PermissionsAndProcessIdentityTests(unittest.TestCase):
                 "splash serve --model=org/model:Q4 --port=8123 --no-webui"
             )
         )
+        # Form 2: Homebrew splash wrapper exec'd into Python launcher.py serve
+        self.assertTrue(
+            mod._matches_server_command(
+                [
+                    "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+                    "-s",
+                    "-u",
+                    "/opt/homebrew/opt/splash/libexec/install/launcher.py",
+                    "serve",
+                    "--model",
+                    "org/model:Q4",
+                    "--port",
+                    "8123",
+                    "--host",
+                    "127.0.0.1",
+                    "--no-webui",
+                ]
+            )
+        )
+        self.assertTrue(
+            mod._matches_server_command(
+                "/opt/homebrew/opt/splash/libexec/python/bin/python3.13 -s -u /opt/homebrew/opt/splash/libexec/install/launcher.py serve --model=org/model:Q4 --port=8123"
+            )
+        )
+        # Form 3: launcher.py exec'd into Python -m server.server (with spaces in macOS paths)
+        self.assertTrue(
+            mod._matches_server_command(
+                [
+                    "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+                    "-u",
+                    "-P",
+                    "-m",
+                    "server.server",
+                    "/Users/alice/Library/Application Support/Splash/models/org--model",
+                    "--model",
+                    "org/model:Q4",
+                    "--binary",
+                    "/opt/homebrew/opt/splash/libexec/engine/splash",
+                    "--port",
+                    "8123",
+                    "--serve-record",
+                    "/Users/alice/Library/Application Support/Splash/runtime/serve-8123.json",
+                    "--host",
+                    "127.0.0.1",
+                    "--no-webui",
+                ]
+            )
+        )
+        self.assertTrue(
+            mod._matches_server_command(
+                [
+                    "/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python",
+                    "-u",
+                    "-P",
+                    "-m",
+                    "server.server",
+                    "/tmp/model-dir",
+                    "--model=org/model:Q4",
+                    "--port=8123",
+                ]
+            )
+        )
+
         for non_match in (
             "vim splash serve --model org/model:Q4 --port 8123",
             "grep splash serve org/model:Q4 8123",
             "/opt/homebrew/bin/splash serve --model org/model:Q4_EXTRA --port 8123",
             "/opt/homebrew/bin/splash serve --model org/model:Q4 --port 8124",
             "/opt/homebrew/bin/splash chat --model org/model:Q4 --port 8123",
+            [
+                "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+                "-s",
+                "-u",
+                "/opt/homebrew/opt/splash/libexec/install/launcher.py",
+                "chat",
+                "--model",
+                "org/model:Q4",
+                "--port",
+                "8123",
+            ],
+            [
+                "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+                "-c",
+                "launcher.py serve --model org/model:Q4 --port 8123",
+            ],
+            [
+                "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+                "-u",
+                "-P",
+                "-m",
+                "http.server",
+                "--model",
+                "org/model:Q4",
+                "--port",
+                "8123",
+            ],
+            [
+                "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+                "-u",
+                "-P",
+                "-m",
+                "server.server",
+                "/tmp/model",
+                "--model",
+                "org/model:Q4",
+                "--port",
+                "8123",
+                "--model",
+                "org/other:Q4",
+            ],
+            [
+                "/opt/homebrew/bin/splash",
+                "serve",
+                "--model",
+                "org/model:Q4",
+                "--port",
+                "8123",
+                "--port",
+            ],
             "",
+            [],
         ):
             with self.subTest(command=non_match):
                 self.assertFalse(mod._matches_server_command(non_match))
+
+    def test_parse_darwin_procargs2_and_live_process_argv(self):
+        mod = load_swift_ask()
+        argv_expected = [
+            "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+            "-u",
+            "-P",
+            "-m",
+            "server.server",
+            "/Users/alice/Library/Application Support/Splash/models/qwen4",
+            "--model",
+            "org/model:Q4",
+            "--port",
+            "8123",
+        ]
+        raw = (
+            struct.pack("=i", len(argv_expected))
+            + b"/opt/homebrew/opt/splash/libexec/python/bin/python3.13\x00\x00\x00"
+            + b"\x00".join(tok.encode("utf-8") for tok in argv_expected)
+            + b"\x00ENV=1\x00"
+        )
+        self.assertEqual(mod._parse_darwin_procargs2(raw), argv_expected)
+
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import time; time.sleep(10)",
+                "Application Support",
+                "--model",
+                "org/model:Q4",
+            ]
+        )
+        try:
+            argv = mod._process_argv(child.pid)
+            self.assertIsNotNone(argv)
+            self.assertEqual(
+                argv[-4:],
+                ["import time; time.sleep(10)", "Application Support", "--model", "org/model:Q4"],
+            )
+        finally:
+            child.terminate()
+            child.wait()
+
+    def test_server_pid_recognizes_all_splash_forms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = load_swift_ask(
+                {"SWIFT_HOME": tmp, "SWIFT_MODEL": "org/model:Q4", "SWIFT_PORT": "8123"}
+            )
+            (Path(tmp) / "server.pid").write_text("54321", encoding="utf-8")
+            for argv in (
+                ["/opt/homebrew/bin/splash", "serve", "--model", "org/model:Q4", "--port", "8123"],
+                [
+                    "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+                    "-s",
+                    "-u",
+                    "/opt/homebrew/opt/splash/libexec/install/launcher.py",
+                    "serve",
+                    "--model",
+                    "org/model:Q4",
+                    "--port",
+                    "8123",
+                ],
+                [
+                    "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+                    "-u",
+                    "-P",
+                    "-m",
+                    "server.server",
+                    "/Users/alice/Library/Application Support/Splash/models/qwen4",
+                    "--model",
+                    "org/model:Q4",
+                    "--port",
+                    "8123",
+                ],
+            ):
+                with self.subTest(argv=argv):
+                    with mock.patch.object(mod, "_process_argv", return_value=argv):
+                        self.assertEqual(mod.server_pid(), 54321)
+
+            with mock.patch.object(
+                mod, "_process_argv", return_value=["/usr/bin/python3", "-m", "http.server"]
+            ):
+                self.assertIsNone(mod.server_pid())
 
     def test_read_pid_rejects_non_positive_pids(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -389,6 +767,10 @@ class AgentDocSecurityTests(unittest.TestCase):
         self.assertNotIn("<<'SWIFT_PROMPT'", content)
         self.assertNotIn("<<SWIFT_PROMPT", content)
         self.assertIn("--prompt-file", content)
+        self.assertIn('mktemp -d "${TMPDIR:-/tmp}/swift-prompt.XXXXXX"', content)
+        self.assertNotIn('mktemp "${TMPDIR:-/tmp}/swift-prompt.XXXXXX"', content)
+        self.assertIn("$prompt_dir/prompt.txt", content)
+        self.assertIn('rm -rf -- "$prompt_dir"', content)
 
 
 if __name__ == "__main__":
