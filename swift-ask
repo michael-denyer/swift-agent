@@ -12,6 +12,7 @@ import json
 import mimetypes
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -78,8 +79,9 @@ PIDFILE = SWIFT_HOME / "server.pid"
 LOCKFILE = SWIFT_HOME / "start.lock"
 LOGFILE = SWIFT_HOME / "logs/server.log"
 SERVE_ARGS = ["--host", "127.0.0.1", "--no-webui"]
-# The first start may download the model, about 36 GB for the default, so the
-# health wait is long. Later starts load from the Hugging Face cache.
+# The first start may download the model, about 37 GB for the default
+# (weights, vision projector, and DFlash2 draft), so the health wait is long.
+# Later starts load from the Hugging Face cache.
 HEALTH_TIMEOUT = 3600.0
 REQUEST_TIMEOUT = 1800.0
 STOP_TIMEOUT = 20.0
@@ -484,12 +486,22 @@ def server_still_named():
     return server_pid() is not None
 
 
+def serve_args():
+    raw = os.environ.get("SWIFT_SERVE_ARGS", "")
+    try:
+        extra = shlex.split(raw)
+    except ValueError as error:
+        die(f"invalid SWIFT_SERVE_ARGS: {error}")
+    return [*SERVE_ARGS, *extra]
+
+
 def spawn(home_fd=None):
     """Start splash serve detached and return a callable reporting it still runs."""
     model = validate_model(MODEL)
     splash = shutil.which("splash")
     if splash is None:
         die("splash is not installed, run: brew install incoai/tap/splash")
+    flags = serve_args()
     with contextlib.ExitStack() as stack:
         if home_fd is None:
             home_fd = stack.enter_context(open_private_dir(SWIFT_HOME))
@@ -498,7 +510,7 @@ def spawn(home_fd=None):
         )
         with open_private(LOGFILE.name, "a", dir_fd=logs_fd) as log:
             child = subprocess.Popen(
-                [splash, "serve", "--model", model, "--port", str(PORT), *SERVE_ARGS],
+                [splash, "serve", "--model", model, "--port", str(PORT), *flags],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -631,21 +643,28 @@ def image_part(path):
     return {"type": "image_url", "image_url": {"url": url}}
 
 
-def ask(model, prompt, system, effort, max_tokens, image_parts=()):
+def ask(
+    model, prompt, system, effort, max_tokens, image_parts=(), thinking_budget=None
+):
     messages = [{"role": "system", "content": system}] if system else []
     if image_parts:
         content = [*image_parts, {"type": "text", "text": prompt}]
     else:
         content = prompt
     messages.append({"role": "user", "content": content})
-    body = json.dumps(
-        {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "reasoning_effort": effort,
-        }
-    ).encode()
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "reasoning_effort": effort,
+    }
+    if effort == "none":
+        # Qwen4's published non-thinking sampling preset (thinking mode uses
+        # splash's family defaults: temperature 1.0, top_p 0.95, top_k 20).
+        payload.update({"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5})
+    if thinking_budget is not None:
+        payload["thinking_token_budget"] = thinking_budget
+    body = json.dumps(payload).encode()
     request = urllib.request.Request(
         f"{BASE_URL}/v1/chat/completions",
         data=body,
@@ -679,7 +698,6 @@ def stop():
     pid = server_pid()
     if pid is None:
         stale = read_pid()
-        _unlink_pidfile()
         model = health()
         if model:
             print(
@@ -688,6 +706,7 @@ def stop():
                 file=sys.stderr,
             )
             return 1
+        _unlink_pidfile()
         note = "no server running"
         if stale is not None:
             note += f", discarded a pidfile naming pid {stale}"
@@ -716,7 +735,15 @@ def ask_once_restarting(prompt, args):
     for attempt in (1, 2):
         model = ensure_running()
         try:
-            return ask(model, prompt, args.system, effort, args.max_tokens, image_parts)
+            return ask(
+                model,
+                prompt,
+                args.system,
+                effort,
+                args.max_tokens,
+                image_parts,
+                args.thinking_budget,
+            )
         except (OSError, ValueError) as error:
             if attempt == 2:
                 die(f"the completion request failed: {error}")
@@ -735,8 +762,14 @@ def main():
         help="read prompt text from a regular, non-symlink file",
     )
     parser.add_argument("--no-think", action="store_true")
-    parser.add_argument("--effort", choices=EFFORTS, default="medium")
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--effort", choices=EFFORTS, default="high")
+    parser.add_argument("--max-tokens", type=int, default=32768)
+    parser.add_argument(
+        "--thinking-budget",
+        type=int,
+        metavar="N",
+        help="cap thinking tokens before closing the think block",
+    )
     parser.add_argument("--system")
     parser.add_argument(
         "--image",

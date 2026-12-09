@@ -773,5 +773,176 @@ class AgentDocSecurityTests(unittest.TestCase):
         self.assertIn('rm -rf -- "$prompt_dir"', content)
 
 
+class ServeArgsAndRequestTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.mod = load_swift_ask({"SWIFT_HOME": tmp.name})
+
+    def test_serve_args_appends_shell_split_env_after_the_fixed_flags(self):
+        cases = {
+            "": [],
+            "--ple-memory off --idle-release 30m --offline": [
+                "--ple-memory",
+                "off",
+                "--idle-release",
+                "30m",
+                "--offline",
+            ],
+            '--cache-dir "/tmp/a b"': ["--cache-dir", "/tmp/a b"],
+        }
+        for raw, extra in cases.items():
+            with self.subTest(raw=raw):
+                with mock.patch.dict(os.environ, {"SWIFT_SERVE_ARGS": raw}):
+                    self.assertEqual(
+                        self.mod.serve_args(), [*self.mod.SERVE_ARGS, *extra]
+                    )
+
+    def test_serve_args_is_the_fixed_flags_when_unset(self):
+        env = {k: v for k, v in os.environ.items() if k != "SWIFT_SERVE_ARGS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(self.mod.serve_args(), self.mod.SERVE_ARGS)
+
+    def test_serve_args_rejects_unbalanced_quotes(self):
+        err = io.StringIO()
+        with (
+            mock.patch.dict(
+                os.environ, {"SWIFT_SERVE_ARGS": '--cache-dir "unterminated'}
+            ),
+            contextlib.redirect_stderr(err),
+            self.assertRaises(SystemExit),
+        ):
+            self.mod.serve_args()
+        self.assertIn("invalid SWIFT_SERVE_ARGS", err.getvalue())
+
+    def test_spawn_passes_serve_args_after_model_and_port(self):
+        fake_child = mock.Mock(pid=424243)
+        with (
+            mock.patch.dict(os.environ, {"SWIFT_SERVE_ARGS": "--ple-memory off --offline"}),
+            mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/splash"),
+            mock.patch.object(
+                self.mod.subprocess, "Popen", return_value=fake_child
+            ) as mock_popen,
+        ):
+            self.mod.spawn()
+        argv = mock_popen.call_args.args[0]
+        self.assertEqual(
+            argv[:6],
+            [
+                "/usr/bin/splash",
+                "serve",
+                "--model",
+                self.mod.MODEL,
+                "--port",
+                str(self.mod.PORT),
+            ],
+        )
+        self.assertEqual(
+            argv[6:], [*self.mod.SERVE_ARGS, "--ple-memory", "off", "--offline"]
+        )
+
+    def test_process_identity_ignores_extra_serve_args(self):
+        argv = [
+            "/opt/homebrew/bin/splash",
+            "serve",
+            "--model",
+            self.mod.MODEL,
+            "--port",
+            str(self.mod.PORT),
+            *self.mod.SERVE_ARGS,
+            "--ple-memory",
+            "off",
+            "--idle-release",
+            "30m",
+            "--offline",
+        ]
+        self.assertTrue(
+            self.mod._matches_server_command(argv, self.mod.MODEL, self.mod.PORT)
+        )
+
+    def _request_body(self, effort, thinking_budget=None):
+        reply = io.BytesIO(json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode())
+        response = mock.MagicMock()
+        response.__enter__.return_value = reply
+        with mock.patch.object(
+            self.mod.LOCAL_OPENER, "open", return_value=response
+        ) as opened:
+            self.mod.ask("m", "hello", None, effort, 64, thinking_budget=thinking_budget)
+        return json.loads(opened.call_args.args[0].data)
+
+    def test_no_think_requests_use_qwen4_non_thinking_sampling(self):
+        body = self._request_body("none")
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.assertEqual(
+            (body["temperature"], body["top_p"], body["presence_penalty"]),
+            (0.7, 0.8, 1.5),
+        )
+
+    def test_thinking_requests_leave_sampling_to_splash(self):
+        body = self._request_body("high")
+        for key in ("temperature", "top_p", "presence_penalty"):
+            self.assertNotIn(key, body)
+
+    def test_thinking_budget_is_sent_only_when_given(self):
+        self.assertEqual(self._request_body("high", 512)["thinking_token_budget"], 512)
+        self.assertNotIn("thinking_token_budget", self._request_body("high"))
+
+    def test_thinking_budget_flag_reaches_ask(self):
+        args = mock.Mock(
+            no_think=False,
+            effort="high",
+            image=[],
+            system=None,
+            max_tokens=100,
+            thinking_budget=64,
+        )
+        with (
+            mock.patch.object(self.mod, "ensure_running", return_value="m"),
+            mock.patch.object(self.mod, "ask", return_value=({}, 0.0)) as mock_ask,
+        ):
+            self.mod.ask_once_restarting("hi", args)
+        self.assertEqual(mock_ask.call_args.args[-1], 64)
+
+    def test_help_lists_thinking_budget(self):
+        self.assertIn("--thinking-budget", run_cli(["--help"]).stdout)
+
+    def test_defaults_are_high_effort_and_32768_tokens_with_no_budget(self):
+        payload = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        with (
+            mock.patch.object(sys, "argv", ["swift-ask", "hi"]),
+            mock.patch.object(
+                self.mod, "ask_once_restarting", return_value=(payload, 0.0)
+            ) as mock_ask,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.mod.main(), 0)
+        args = mock_ask.call_args.args[1]
+        self.assertEqual(args.effort, "high")
+        self.assertEqual(args.max_tokens, 32768)
+        self.assertIsNone(args.thinking_budget)
+
+    def test_stop_keeps_the_pidfile_while_an_unnamed_server_still_serves(self):
+        with (
+            mock.patch.object(self.mod, "server_pid", return_value=None),
+            mock.patch.object(self.mod, "read_pid", return_value=4242),
+            mock.patch.object(self.mod, "health", return_value="some/model"),
+            mock.patch.object(self.mod, "_unlink_pidfile") as unlink,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(self.mod.stop(), 1)
+        unlink.assert_not_called()
+
+    def test_stop_discards_a_stale_pidfile_when_nothing_serves(self):
+        with (
+            mock.patch.object(self.mod, "server_pid", return_value=None),
+            mock.patch.object(self.mod, "read_pid", return_value=4242),
+            mock.patch.object(self.mod, "health", return_value=None),
+            mock.patch.object(self.mod, "_unlink_pidfile") as unlink,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(self.mod.stop(), 0)
+        unlink.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
