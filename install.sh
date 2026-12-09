@@ -10,7 +10,9 @@ die() {
     exit 1
 }
 
-[ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] || die "Apple Silicon macOS only"
+if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
+    die "Apple Silicon macOS only"
+fi
 command -v python3 >/dev/null || die "python3 not found: brew install python"
 command -v splash >/dev/null || die "splash not found: brew install incoai/tap/splash"
 
