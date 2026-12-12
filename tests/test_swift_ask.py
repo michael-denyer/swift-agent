@@ -308,8 +308,8 @@ class ValidationTests(unittest.TestCase):
 
     def test_validate_model_accepts_valid_ids(self):
         for good in (
+            "oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw",
             "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
-            "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0",
         ):
             self.assertEqual(self.mod.validate_model(good), good)
 
