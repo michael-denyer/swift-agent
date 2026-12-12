@@ -71,7 +71,7 @@ def parse_port(raw):
 
 SWIFT_HOME = Path(os.environ.get("SWIFT_HOME") or Path.home() / ".local/share/swift")
 MODEL = validate_model(
-    os.environ.get("SWIFT_MODEL") or "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+    os.environ.get("SWIFT_MODEL") or "oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw"
 )
 PORT = parse_port(os.environ.get("SWIFT_PORT"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
@@ -79,7 +79,7 @@ PIDFILE = SWIFT_HOME / "server.pid"
 LOCKFILE = SWIFT_HOME / "start.lock"
 LOGFILE = SWIFT_HOME / "logs/server.log"
 SERVE_ARGS = ["--host", "127.0.0.1", "--no-webui"]
-# The first start may download the model, about 37 GB for the default
+# The first start may download the model, about 29 GB for the default
 # (weights, vision projector, and DFlash2 draft), so the health wait is long.
 # Later starts load from the Hugging Face cache.
 HEALTH_TIMEOUT = 3600.0
