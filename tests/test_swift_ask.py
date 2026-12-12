@@ -669,7 +669,7 @@ class PermissionsAndProcessIdentityTests(unittest.TestCase):
             with self.subTest(command=non_match):
                 self.assertFalse(mod._matches_server_command(non_match))
 
-    def test_parse_darwin_procargs2_and_live_process_argv(self):
+    def test_parse_darwin_procargs2(self):
         mod = load_swift_ask()
         argv_expected = [
             "/opt/homebrew/opt/splash/libexec/python/bin/python3",
@@ -691,26 +691,25 @@ class PermissionsAndProcessIdentityTests(unittest.TestCase):
         )
         self.assertEqual(mod._parse_darwin_procargs2(raw), argv_expected)
 
-        child = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                "import time; time.sleep(10)",
-                "Application Support",
-                "--model",
-                "org/model:Q4",
-            ]
-        )
-        try:
+    def test_live_process_argv(self):
+        mod = load_swift_ask()
+        # Wait for the child to finish exec before reading /proc/<pid>/cmdline.
+        # Closing stdin on context exit lets it finish even if an assertion fails.
+        args = [
+            "import sys; print('ready', flush=True); sys.stdin.read()",
+            "Application Support",
+            "--model",
+            "org/model:Q4",
+        ]
+        with subprocess.Popen(
+            [sys.executable, "-c", *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as child:
+            self.assertEqual(child.stdout.readline(), b"ready\n")
             argv = mod._process_argv(child.pid)
             self.assertIsNotNone(argv)
-            self.assertEqual(
-                argv[-4:],
-                ["import time; time.sleep(10)", "Application Support", "--model", "org/model:Q4"],
-            )
-        finally:
-            child.terminate()
-            child.wait()
+            self.assertEqual(argv[-len(args):], args)
 
     def test_server_pid_recognizes_all_splash_forms(self):
         with tempfile.TemporaryDirectory() as tmp:
