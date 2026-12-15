@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import NoReturn
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_PROMPT_BYTES = 10 * 1024 * 1024
@@ -96,7 +97,7 @@ def log_tail(count=30):
     return "".join(text.splitlines(True)[-count:])
 
 
-def die(message):
+def die(message) -> NoReturn:
     print(f"swift-ask: {message}", file=sys.stderr)
     tail = log_tail()
     if tail:
@@ -552,17 +553,19 @@ def ensure_running():
     if model:
         return model
 
-    with open_private_dir(SWIFT_HOME) as home_fd:
-        with open_private(LOCKFILE.name, "a", dir_fd=home_fd) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            model = health()
-            if model:
-                return model
-            if server_pid() is not None:
-                alive = server_still_named
-            else:
-                _unlink_pidfile(home_fd=home_fd)
-                alive = spawn(home_fd=home_fd)
+    with (
+        open_private_dir(SWIFT_HOME) as home_fd,
+        open_private(LOCKFILE.name, "a", dir_fd=home_fd) as lock,
+    ):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        model = health()
+        if model:
+            return model
+        if server_pid() is not None:
+            alive = server_still_named
+        else:
+            _unlink_pidfile(home_fd=home_fd)
+            alive = spawn(home_fd=home_fd)
     return wait_for_health(alive, HEALTH_TIMEOUT)
 
 

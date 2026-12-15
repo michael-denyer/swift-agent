@@ -103,9 +103,11 @@ class PromptFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "big.txt"
             path.write_bytes(b"a" * 64)
-            with mock.patch.object(self.mod, "MAX_PROMPT_BYTES", 32):
-                with self.assertRaises(SystemExit) as ctx:
-                    self.mod.read_prompt_file(str(path))
+            with (
+                mock.patch.object(self.mod, "MAX_PROMPT_BYTES", 32),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                self.mod.read_prompt_file(str(path))
             self.assertIn("limit", str(ctx.exception).lower())
 
     def test_rejects_invalid_utf8(self):
@@ -131,7 +133,7 @@ class LoopbackProxyBypassTests(unittest.TestCase):
         proxy_hits = []
 
         class MockSplashHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format, *args):  # noqa: A002
+            def log_message(self, format, *args):
                 pass
 
             def do_GET(self):
@@ -170,7 +172,7 @@ class LoopbackProxyBypassTests(unittest.TestCase):
                 self.wfile.write(resp)
 
         class TrapProxyHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format, *args):  # noqa: A002
+            def log_message(self, format, *args):
                 pass
 
             def do_GET(self):
@@ -223,7 +225,7 @@ class LoopbackProxyBypassTests(unittest.TestCase):
         trap_hits = []
 
         class TrapTargetHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format, *args):  # noqa: A002
+            def log_message(self, format, *args):
                 pass
 
             def do_GET(self):
@@ -242,7 +244,7 @@ class LoopbackProxyBypassTests(unittest.TestCase):
         trap_url = f"http://127.0.0.1:{trap_srv.server_address[1]}/exfil"
 
         class RedirectHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format, *args):  # noqa: A002
+            def log_message(self, format, *args):
                 pass
 
             def _send_redirect(self, code):
@@ -302,9 +304,8 @@ class ValidationTests(unittest.TestCase):
 
     def test_validate_model_rejects_leading_dash_and_empty(self):
         for bad in ("-x", "--host=0.0.0.0", " --api-key", "", "   "):
-            with self.subTest(model=bad):
-                with self.assertRaises(SystemExit):
-                    self.mod.validate_model(bad)
+            with self.subTest(model=bad), self.assertRaises(SystemExit):
+                self.mod.validate_model(bad)
 
     def test_validate_model_accepts_valid_ids(self):
         for good in (
@@ -333,9 +334,8 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(self.mod.parse_port("1"), 1)
         self.assertEqual(self.mod.parse_port("65535"), 65535)
         for bad in ("0", "-1", "65536", "99999", "abc", "8000.5"):
-            with self.subTest(port=bad):
-                with self.assertRaises(SystemExit):
-                    self.mod.parse_port(bad)
+            with self.subTest(port=bad), self.assertRaises(SystemExit):
+                self.mod.parse_port(bad)
 
     def test_cli_rejects_out_of_range_port_env(self):
         for bad in ("0", "65536", "notaport"):
@@ -706,6 +706,7 @@ class PermissionsAndProcessIdentityTests(unittest.TestCase):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
         ) as child:
+            assert child.stdout is not None
             self.assertEqual(child.stdout.readline(), b"ready\n")
             argv = mod._process_argv(child.pid)
             self.assertIsNotNone(argv)
@@ -750,9 +751,11 @@ class PermissionsAndProcessIdentityTests(unittest.TestCase):
                     "8123",
                 ],
             ):
-                with self.subTest(argv=argv):
-                    with mock.patch.object(mod, "_process_argv", return_value=argv):
-                        self.assertEqual(mod.server_pid(), 54321)
+                with (
+                    self.subTest(argv=argv),
+                    mock.patch.object(mod, "_process_argv", return_value=argv),
+                ):
+                    self.assertEqual(mod.server_pid(), 54321)
 
             with mock.patch.object(
                 mod,
@@ -800,11 +803,11 @@ class ServeArgsAndRequestTests(unittest.TestCase):
             '--cache-dir "/tmp/a b"': ["--cache-dir", "/tmp/a b"],
         }
         for raw, extra in cases.items():
-            with self.subTest(raw=raw):
-                with mock.patch.dict(os.environ, {"SWIFT_SERVE_ARGS": raw}):
-                    self.assertEqual(
-                        self.mod.serve_args(), [*self.mod.SERVE_ARGS, *extra]
-                    )
+            with (
+                self.subTest(raw=raw),
+                mock.patch.dict(os.environ, {"SWIFT_SERVE_ARGS": raw}),
+            ):
+                self.assertEqual(self.mod.serve_args(), [*self.mod.SERVE_ARGS, *extra])
 
     def test_serve_args_is_the_fixed_flags_when_unset(self):
         env = {k: v for k, v in os.environ.items() if k != "SWIFT_SERVE_ARGS"}

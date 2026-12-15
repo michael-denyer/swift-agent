@@ -31,7 +31,7 @@ The subagent relays the task to `swift-ask` and returns the local model's answer
 `swift-ask` decides what to do from `GET /ready` and its pidfile:
 
 | Ready | Pidfile process | Action |
-|---|---|---|
+| --- | --- | --- |
 | ok | any | Use the running server. |
 | down | alive | Wait. Another caller is starting it. |
 | down | dead or missing | Remove the stale pidfile, start the server, wait. |
@@ -57,7 +57,7 @@ swift-ask --no-think --image invoice.png "What is the invoice number and the tot
 A server started with `--language-only`, as earlier versions of this launcher did, answers image requests with `HTTP 400: image input is not supported: this model is serving without vision`. Run `swift-ask --stop` once, and the next request starts a server with vision.
 
 | Variable | Default | Purpose |
-|---|---|---|
+| --- | --- | --- |
 | `SWIFT_HOME` | `~/.local/share/swift` | Logs, pidfile, start lock. |
 | `SWIFT_MODEL` | `oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw` | The model splash serves, as `splash serve --model` takes it. |
 | `SWIFT_PORT` | `8000` | Server port on `127.0.0.1`, splash's default. |
@@ -78,7 +78,7 @@ It has been tested only on a 64 GB Mac. Idle after load, the engine used 18 GB w
 Measured with splash 1.8.0 on an M5 Pro (20 GPU cores, 64 GB) on 2026-12-12, with each model serving alone, `--ple-memory off --idle-release 30m --offline`, thinking off, and requests sent with `temperature: 0`. All three loaded Inco's draft. Accuracy ran twice per model. Speed is the median over three server starts in rotated order, on six short prompts (prose, code, JSON, a file edit, math, SQL; output capped at 512 tokens) and two long ones (8.9K and 36K tokens of Python standard-library source), with `cached_tokens` 0 in every request.
 
 | | Unsloth `UD-Q4_K_M` | Ora 3.5bpw | Ora 2.6bpw |
-|---|---:|---:|---:|
+| --- | ---: | ---: | ---: |
 | HumanEval pass@1, 164 problems, two runs | 153, 150 | 153, 151 | 151, 152 |
 | GSM8K, 200 sampled problems, two runs | 196, 196 | 194, 195 | 193, 191 |
 | Decode, all short prompts | 165 tok/s | 191 tok/s | 218 tok/s |
@@ -132,6 +132,7 @@ The first start downloads the model into the Hugging Face Hub cache, so the read
 - `swift-ask` is the client and launcher. Python standard library only.
 - `install.sh` links the Swift launcher and agent definition into place.
 - `assets/swift-architecture.png` illustrates the request and startup flow.
+- `tests/` holds the unit tests, run with `python3 -m unittest discover -s tests`. CI runs them, and runs the pre-commit hooks (private-key detection, ruff, ty, markdownlint) over all files; `prek run --all-files` does the same locally. The gitleaks hook checks staged changes on commit, and the Secret scan workflow scans each push's commits.
 
 ## Limits
 

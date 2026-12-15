@@ -13,18 +13,18 @@ Never embed prompt text inline in a shell command or a fixed heredoc: untrusted 
 
 1. Create a private temporary directory:
 
-```bash
-mktemp -d "${TMPDIR:-/tmp}/swift-prompt.XXXXXX"
-```
+   ```bash
+   mktemp -d "${TMPDIR:-/tmp}/swift-prompt.XXXXXX"
+   ```
 
 2. Use the `Write` tool to create the new file `<dir from mktemp>/prompt.txt` containing the full task (with every piece of context the model needs).
 3. Run `swift-ask` and remove the temporary directory on exit (on both success and failure):
 
-```bash
-prompt_dir='<dir from mktemp>'
-trap 'rm -rf -- "$prompt_dir"' EXIT
-swift-ask --effort high --prompt-file "$prompt_dir/prompt.txt"
-```
+   ```bash
+   prompt_dir='<dir from mktemp>'
+   trap 'rm -rf -- "$prompt_dir"' EXIT
+   swift-ask --effort high --prompt-file "$prompt_dir/prompt.txt"
+   ```
 
 If step 2 fails before step 3 runs, remove the temporary directory with `rm -rf -- "$prompt_dir"`.
 
