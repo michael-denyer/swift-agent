@@ -63,9 +63,7 @@ def parse_port(raw):
             f"swift-ask: invalid SWIFT_PORT {raw!r}: must be an integer in 1..65535"
         ) from error
     if not (1 <= port <= 65535):
-        raise SystemExit(
-            f"swift-ask: invalid SWIFT_PORT {port}: must be in 1..65535"
-        )
+        raise SystemExit(f"swift-ask: invalid SWIFT_PORT {port}: must be in 1..65535")
     return port
 
 
@@ -135,7 +133,9 @@ def _open_existing_private_dir_fd(path, *, dir_fd=None):
     try:
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
-            raise NotADirectoryError(errno.ENOTDIR, f"not a directory: {target}", target)
+            raise NotADirectoryError(
+                errno.ENOTDIR, f"not a directory: {target}", target
+            )
         if st.st_uid != os.getuid():
             raise PermissionError(
                 errno.EPERM,
@@ -350,7 +350,9 @@ def _linux_process_argv(pid):
         return None
     if raw.endswith(b"\x00"):
         raw = raw[:-1]
-    return [part.decode("utf-8", errors="surrogateescape") for part in raw.split(b"\x00")]
+    return [
+        part.decode("utf-8", errors="surrogateescape") for part in raw.split(b"\x00")
+    ]
 
 
 def _process_argv(pid):
@@ -566,11 +568,7 @@ def ensure_running():
 
 def read_prompt_file(path):
     """Read UTF-8 prompt text from a regular, non-symlink file."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as error:
@@ -582,9 +580,7 @@ def read_prompt_file(path):
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise SystemExit(
-                f"swift-ask: --prompt-file must be a regular file: {path}"
-            )
+            raise SystemExit(f"swift-ask: --prompt-file must be a regular file: {path}")
         if st.st_size > MAX_PROMPT_BYTES:
             raise SystemExit(
                 f"swift-ask: --prompt-file exceeds {MAX_PROMPT_BYTES // (1024 * 1024)} MiB limit: {path}"
@@ -613,7 +609,9 @@ def image_part(path):
     """Return an OpenAI image_url content part holding the file as a data URL."""
     mime, _ = mimetypes.guess_type(path)
     if not mime or not mime.startswith("image/"):
-        raise SystemExit(f"swift-ask: {path} is not an image file this launcher recognises")
+        raise SystemExit(
+            f"swift-ask: {path} is not an image file this launcher recognises"
+        )
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
