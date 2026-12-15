@@ -1,0 +1,2 @@
+# swift-ask runs under /usr/bin/env python3, which is 3.9 on a stock Mac.
+target-version = "py39"
