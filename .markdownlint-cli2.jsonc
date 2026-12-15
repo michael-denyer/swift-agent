@@ -1,0 +1,8 @@
+{
+  "config": {
+    // Prose is one paragraph per line.
+    "MD013": false,
+    // agents/*.md bodies are system prompts that follow front matter, not documents.
+    "MD041": false
+  }
+}
