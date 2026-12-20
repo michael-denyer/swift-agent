@@ -235,6 +235,29 @@ class BenchUnitTest(unittest.TestCase):
         self.assertEqual(bench.rotated([1, 2, 3], 1), [2, 3, 1])
         self.assertEqual(bench.rotated([1, 2, 3], 5), [3, 1, 2])
 
+    def test_long_prompts_share_no_cacheable_prefix(self):
+        # The shorter long prompt's source is a prefix of the longer one's,
+        # so only a per-request nonce keeps the second from hitting the cache.
+        sent = []
+        args = mock.Mock(
+            warmup=0, long=True, max_tokens=8, long_max_tokens=8, timeout=1
+        )
+        long_prompts = [
+            {"category": "long-1k", "tokens": 1000, "question": "q"},
+            {"category": "long-2k", "tokens": 2000, "question": "q"},
+        ]
+        with (
+            mock.patch.object(bench, "served_model", return_value="m"),
+            mock.patch.object(
+                bench,
+                "complete",
+                side_effect=lambda b, m, text, *a: sent.append(text) or {},
+            ),
+        ):
+            bench.measure("http://x", [], long_prompts, args, lambda row: None)
+        self.assertEqual(len(sent), 2)
+        self.assertLess(len(os.path.commonprefix(sent)), len("[run ") + 4)
+
     def test_stdlib_text_is_stable_and_sized(self):
         text = bench.stdlib_text(2000)
         self.assertEqual(text, bench.stdlib_text(2000))

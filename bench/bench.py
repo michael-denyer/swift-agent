@@ -11,8 +11,8 @@ rotated by one model each round, measures it and stops it before the next
 starts, so that only one model holds memory at a time. A measurement is two
 warmup requests, the short prompts of prompts.json (prose, code, JSON, a file
 edit, math and SQL) and the long prompts, built from this Python's standard
-library source behind a fresh nonce so that no prefix cache holds them. Every
-request is greedy (temperature 0) with thinking off.
+library source behind a fresh nonce per request so that no prefix cache holds
+them. Every request is greedy (temperature 0) with thinking off.
 
 Rates are the server's own `timings`: decode tok/s is `predicted_per_second`
 (output after the first emission over its time), prefill tok/s is
@@ -292,13 +292,15 @@ def measure(base, short, long_prompts, args, log):
     model = served_model(base)
     for _ in range(args.warmup):
         complete(base, model, WARMUP_TEXT, 32, args.timeout)
-    nonce = secrets.token_hex(6)
     for prompt in short:
-        text = f"[run {nonce}] {prompt['text']}"
+        text = f"[run {secrets.token_hex(6)}] {prompt['text']}"
         row = complete(base, model, text, args.max_tokens, args.timeout)
         row.update(category=prompt["category"], kind="short")
         log(row)
     for prompt in long_prompts if args.long else []:
+        # One nonce per request: each long prompt's source is a prefix of the
+        # next one's, so a shared nonce would let the cache serve it.
+        nonce = secrets.token_hex(6)
         text = f"[run {nonce}]\n{stdlib_text(prompt['tokens'])}\n\n{prompt['question']}"
         row = complete(base, model, text, args.long_max_tokens, args.timeout)
         row.update(category=prompt["category"], kind="long")
