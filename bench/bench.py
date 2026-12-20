@@ -12,7 +12,9 @@ starts, so that only one model holds memory at a time. A measurement is two
 warmup requests, the short prompts of prompts.json (prose, code, JSON, a file
 edit, math and SQL) and the long prompts, built from this Python's standard
 library source behind a fresh nonce per request so that no prefix cache holds
-them. Every request is greedy (temperature 0) with thinking off.
+them. Every request is greedy (temperature 0) with thinking off, or with
+--recommended at each model's `effort` from models.json, thinking on, with
+the sampling splash applies for the model's family.
 
 Rates are the server's own `timings`: decode tok/s is `predicted_per_second`
 (output after the first emission over its time), prefill tok/s is
@@ -154,14 +156,16 @@ def served_model(base):
     return data["data"][0]["id"]
 
 
-def complete(base, model, text, max_tokens, timeout):
+def complete(base, model, text, max_tokens, timeout, effort=None):
     body = {
         "model": model,
         "messages": [{"role": "user", "content": text}],
         "max_tokens": max_tokens,
-        "temperature": 0,
-        "reasoning_effort": "none",
     }
+    if effort is None:
+        body.update(temperature=0, reasoning_effort="none")
+    else:  # no sampling fields, so splash applies the family's published ones
+        body.update(reasoning_effort=effort)
     started = time.monotonic()
     try:
         data = http_json(f"{base}/v1/chat/completions", body, timeout=timeout)
@@ -188,7 +192,11 @@ def complete(base, model, text, max_tokens, timeout):
         "draft_n": timings.get("draft_n"),
         "draft_accepted": timings.get("draft_n_accepted"),
         "cycles": speculation.get("cycles"),
+        "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get(
+            "reasoning_tokens"
+        ),
         "finish_reason": choice.get("finish_reason"),
+        "content_chars": len(content or ""),
         "content_sha256": hashlib.sha256((content or "").encode()).hexdigest()[:16],
     }
 
@@ -290,13 +298,13 @@ class Server:
 # ---------------------------------------------------------------- measure
 
 
-def measure(base, short, long_prompts, args, log):
+def measure(base, short, long_prompts, args, log, effort=None):
     model = served_model(base)
     for _ in range(args.warmup):
-        complete(base, model, WARMUP_TEXT, 32, args.timeout)
+        complete(base, model, WARMUP_TEXT, 32, args.timeout, effort)
     for prompt in short:
         text = f"[run {secrets.token_hex(6)}] {prompt['text']}"
-        row = complete(base, model, text, args.max_tokens, args.timeout)
+        row = complete(base, model, text, args.max_tokens, args.timeout, effort)
         row.update(category=prompt["category"], kind="short")
         log(row)
     for prompt in long_prompts if args.long else []:
@@ -304,7 +312,7 @@ def measure(base, short, long_prompts, args, log):
         # next one's, so a shared nonce would let the cache serve it.
         nonce = secrets.token_hex(6)
         text = f"[run {nonce}]\n{stdlib_text(prompt['tokens'])}\n\n{prompt['question']}"
-        row = complete(base, model, text, args.long_max_tokens, args.timeout)
+        row = complete(base, model, text, args.long_max_tokens, args.timeout, effort)
         row.update(category=prompt["category"], kind="long")
         log(row)
     return model
@@ -333,6 +341,12 @@ def acceptance(rows):
 def cmd_run(args):
     common, models = load_config(args.config, args.only, args.tuning)
     short, long_prompts = load_prompts(args.prompts)
+    if args.recommended:
+        missing = [spec["label"] for spec in models if not spec.get("effort")]
+        if missing:
+            raise BenchError(
+                f"--recommended needs an effort for {', '.join(missing)} in {args.config}"
+            )
     out = Path(args.out or DEFAULT_RESULTS / time.strftime("%Y%m%d-%H%M%S"))
     # Rows append and rounds restart at zero, so a rerun would pool with the old one.
     if out.is_dir() and any(out.iterdir()):
@@ -348,6 +362,7 @@ def cmd_run(args):
         "common_args": common,
         "models": models,
         "rounds": args.rounds,
+        "recommended": args.recommended,
         "max_tokens": args.max_tokens,
         "long_max_tokens": args.long_max_tokens,
         "python_stdlib": sysconfig.get_paths()["stdlib"],
@@ -380,7 +395,8 @@ def cmd_run(args):
                         handle.write(json.dumps(row) + "\n")
                     print(describe(row), flush=True)
 
-                served = measure(server.base, short, long_prompts, args, log)
+                effort = spec["effort"] if args.recommended else None
+                served = measure(server.base, short, long_prompts, args, log, effort)
                 with (out / "starts.jsonl").open("a") as handle:
                     handle.write(
                         json.dumps(
@@ -501,7 +517,12 @@ def report(out):
         f"splash {meta.get('splash_version') or '?'}"
         + (f" ({meta['splash_commit'][:10]})" if meta.get("splash_commit") else "")
         + f" · {meta['machine'].get('chip', '?')}"
-        f" · {meta['rounds']} rounds · greedy, thinking off",
+        f" · {meta['rounds']} rounds · "
+        + (
+            "each model's recommended effort, its family's sampling"
+            if meta.get("recommended")
+            else "greedy, thinking off"
+        ),
         "",
         "| | " + " | ".join(f"`{label}`" for label in labels) + " |",
         "|---|" + "---:|" * len(labels),
@@ -528,6 +549,25 @@ def report(out):
             for x in labels
         ],
     )
+    if meta.get("recommended"):
+        # Decode rates now mix reasoning and answer tokens, and the models
+        # reason at different lengths, so show what an answer costs.
+        line(
+            "Reasoning tokens, short prompts",
+            [
+                fmt(
+                    per_round(by[x], lambda r: r["kind"] == "short", "reasoning_tokens")
+                )
+                for x in labels
+            ],
+        )
+        line(
+            "Seconds per short answer",
+            [
+                fmt(per_round(by[x], lambda r: r["kind"] == "short", "wall_s"), 1)
+                for x in labels
+            ],
+        )
     for category in longs:
         pick = lambda r, c=category: r["category"] == c
         line(
@@ -576,6 +616,14 @@ def report(out):
         notes.append(
             f"- {len(cached)} long request(s) hit a prefix cache, so their prefill is not cold."
         )
+    if meta.get("recommended"):
+        unfinished = [
+            r for r in rows if r["finish_reason"] == "length" or r["content_chars"] == 0
+        ]
+        if unfinished:
+            notes.append(
+                f"- {len(unfinished)} request(s) ended at max_tokens or without an answer."
+            )
     spread = []
     for label in labels:
         rates = {}
@@ -708,6 +756,12 @@ def parse_args(argv=None):
     )
     run.add_argument(
         "--keep-going", action="store_true", help="skip a model that fails"
+    )
+    run.add_argument(
+        "--recommended",
+        action="store_true",
+        help="send each model's effort from the config and the family's sampling"
+        " (default: greedy, thinking off)",
     )
     run.set_defaults(func=cmd_run)
 

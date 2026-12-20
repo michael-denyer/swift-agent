@@ -50,12 +50,16 @@ FAKE_SPLASH = textwrap.dedent(
             else: self.send_error(404)
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert body["temperature"] == 0 and body["reasoning_effort"] == "none"
+            settings = {k: body.get(k) for k in ("temperature", "reasoning_effort")}
+            with open(os.environ["BODIES"], "a") as f:
+                f.write(json.dumps(settings) + "\\n")
             n = min(body["max_tokens"], 100)
+            thought = 0 if body["reasoning_effort"] == "none" else n // 2
             prompt = len(body["messages"][0]["content"]) // 3
             self.send({
                 "choices": [{"message": {"content": "x" * n}, "finish_reason": "stop"}],
-                "usage": {"completion_tokens": n, "prompt_tokens": prompt},
+                "usage": {"completion_tokens": n, "prompt_tokens": prompt,
+                          "completion_tokens_details": {"reasoning_tokens": thought}},
                 "timings": {"prompt_n": prompt, "cache_n": 0, "prompt_ms": 50.0,
                             "prompt_per_second": prompt / 0.05,
                             "predicted_per_second": rate,
@@ -86,6 +90,7 @@ class BenchRunTest(unittest.TestCase):
         )
         self.splash.chmod(0o755)
         self.calls = self.tmp / "calls.jsonl"
+        self.bodies = self.tmp / "bodies.jsonl"
         self.config = self.tmp / "models.json"
         self.config.write_text(
             json.dumps(
@@ -96,8 +101,13 @@ class BenchRunTest(unittest.TestCase):
                             "label": "qwen",
                             "model": "o/Qwen4-GGUF:3.5bpw",
                             "args": ["--x"],
+                            "effort": "high",
                         },
-                        {"label": "glimmer", "model": "u/Muse-Glimmer-GGUF:Q8_0"},
+                        {
+                            "label": "glimmer",
+                            "model": "u/Muse-Glimmer-GGUF:Q8_0",
+                            "effort": "xhigh",
+                        },
                     ],
                     "tuning": [
                         {
@@ -123,7 +133,7 @@ class BenchRunTest(unittest.TestCase):
         )
 
     def run_bench(self, *args):
-        env = dict(os.environ, CALLS=str(self.calls))
+        env = dict(os.environ, CALLS=str(self.calls), BODIES=str(self.bodies))
         return subprocess.run(
             [sys.executable, str(BENCH_PATH), *args],
             capture_output=True,
@@ -173,6 +183,9 @@ class BenchRunTest(unittest.TestCase):
         ]
         self.assertEqual(len(rows), 2 * 2 * 3)
         self.assertEqual({row["cached_tokens"] for row in rows}, {0})
+        greedy = {"temperature": 0, "reasoning_effort": "none"}
+        bodies = [json.loads(line) for line in self.bodies.read_text().splitlines()]
+        self.assertEqual([body for body in bodies if body != greedy], [])
         self.assertFalse((out / "report.md").exists())  # run prints; `report` saves
         self.assertIn(
             "| Decode, all short prompts (tok/s) | 190.0 | 40.0 |", result.stdout
@@ -205,6 +218,35 @@ class BenchRunTest(unittest.TestCase):
             {path.name: path.read_bytes() for path in out.iterdir()}, files
         )
         self.assertEqual(self.calls.read_text(), calls)
+
+    def test_recommended_sends_each_models_effort_and_leaves_sampling(self):
+        common = [
+            "run",
+            "--splash", str(self.splash),
+            "--config", str(self.config),
+            "--prompts", str(self.prompts),
+            "--port", str(free_port()),
+            "--rounds", "1",
+            "--warmup", "0",
+            "--settle", "0",
+            "--recommended",
+        ]  # fmt: skip
+        result = self.run_bench(*common, "--out", str(self.tmp / "recommended"))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        bodies = [json.loads(line) for line in self.bodies.read_text().splitlines()]
+        self.assertEqual(
+            sorted(body["reasoning_effort"] for body in bodies),
+            ["high"] * 3 + ["xhigh"] * 3,
+        )
+        self.assertEqual({body["temperature"] for body in bodies}, {None})
+        self.assertIn("each model's recommended effort", result.stdout)
+        self.assertIn("| Reasoning tokens, short prompts | 50 | 50 |", result.stdout)
+
+        refused = self.run_bench(
+            *common, "--only", "glimmer+act", "--out", str(self.tmp / "no-effort")
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("needs an effort for glimmer+act", refused.stderr)
 
     def test_prefetch_starts_each_model_once_online(self):
         result = self.run_bench(
@@ -281,7 +323,7 @@ class BenchUnitTest(unittest.TestCase):
             mock.patch.object(
                 bench,
                 "complete",
-                side_effect=lambda b, m, text, *a: sent.append(text) or {},
+                side_effect=lambda b, m, text, *a, **k: sent.append(text) or {},
             ),
         ):
             bench.measure("http://x", [], long_prompts, args, lambda row: None)
