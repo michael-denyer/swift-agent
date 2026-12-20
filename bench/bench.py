@@ -178,9 +178,10 @@ def complete(base, model, text, max_tokens, timeout, effort=None):
     wall = time.monotonic() - started
     timings = data.get("timings") or {}
     usage = data.get("usage") or {}
+    details = usage.get("completion_tokens_details") or {}
     speculation = (data.get("metrics") or {}).get("speculation") or {}
     choice = (data.get("choices") or [{}])[0]
-    content = (choice.get("message") or {}).get("content")
+    content = (choice.get("message") or {}).get("content") or ""
     return {
         "wall_s": wall,
         "completion_tokens": usage.get("completion_tokens", timings.get("predicted_n")),
@@ -192,12 +193,10 @@ def complete(base, model, text, max_tokens, timeout, effort=None):
         "draft_n": timings.get("draft_n"),
         "draft_accepted": timings.get("draft_n_accepted"),
         "cycles": speculation.get("cycles"),
-        "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get(
-            "reasoning_tokens"
-        ),
+        "reasoning_tokens": details.get("reasoning_tokens"),
         "finish_reason": choice.get("finish_reason"),
-        "content_chars": len(content or ""),
-        "content_sha256": hashlib.sha256((content or "").encode()).hexdigest()[:16],
+        "content_chars": len(content),
+        "content_sha256": hashlib.sha256(content.encode()).hexdigest()[:16],
     }
 
 
@@ -531,13 +530,13 @@ def report(out):
     def line(name, values):
         lines.append(f"| {name} | " + " | ".join(values) + " |")
 
+    def is_short(row):
+        return row["kind"] == "short"
+
     by = {label: [row for row in rows if row["label"] == label] for label in labels}
     line(
         "Decode, all short prompts (tok/s)",
-        [
-            fmt(per_round(by[x], lambda r: r["kind"] == "short", "decode_tps"), 1)
-            for x in labels
-        ],
+        [fmt(per_round(by[x], is_short, "decode_tps"), 1) for x in labels],
     )
     line(
         "Decode: " + " / ".join(shorts),
@@ -554,19 +553,11 @@ def report(out):
         # reason at different lengths, so show what an answer costs.
         line(
             "Reasoning tokens, short prompts",
-            [
-                fmt(
-                    per_round(by[x], lambda r: r["kind"] == "short", "reasoning_tokens")
-                )
-                for x in labels
-            ],
+            [fmt(per_round(by[x], is_short, "reasoning_tokens")) for x in labels],
         )
         line(
             "Seconds per short answer",
-            [
-                fmt(per_round(by[x], lambda r: r["kind"] == "short", "wall_s"), 1)
-                for x in labels
-            ],
+            [fmt(per_round(by[x], is_short, "wall_s"), 1) for x in labels],
         )
     for category in longs:
         pick = lambda r, c=category: r["category"] == c
