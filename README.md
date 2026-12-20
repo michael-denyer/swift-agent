@@ -99,9 +99,27 @@ If splash's downloader stalls, `hf download oracomputing/Qwen4-35B-A3B-Ora-GGUF 
 
 ### Against Muse Glimmer 1.5
 
-[Muse Glimmer 1.5 30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) is a dense model: every token reads all 30B parameters, where Qwen4 reads 3B. It is about a third of Qwen4's speed at Unsloth's 4-bit quant and a fifth at 8-bit, and the default model stays Qwen4.
+[Muse Glimmer 1.5 30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) is a dense model: every token reads all 30B parameters, where Qwen4 reads 3B. At each model card's recommended settings, Glimmer decodes at about a third of Qwen4's rate at Unsloth's 4-bit quant and a fifth at 8-bit. It also reasons about 2.2 times as long, so a short answer takes 5 to 7 times as long. The default model stays Qwen4.
 
-Measured on 2026-12-20 on an M5 Pro (20 GPU cores, 64 GB) with a source build of splash at commit `5ec5eb71`, the [splash 1.9.0](https://github.com/incoai/splash/releases/tag/1.9.0) release commit, using `bench/bench.py run --rounds 3 --tuning`. Each model served alone with `--idle-release 30m --offline`, Qwen4 also with `--ple-memory off`. Each Glimmer quant ran twice, once with splash's defaults (bf16 activations) and once with `--activations auto`. splash chose the drafts on its own: Inco's `incoai/Qwen4-35B-A3B-DFlash2` for Qwen4 and `meta-models/Muse-Glimmer-1.5-30B-assistant` for Glimmer. The method is the one in [Benchmarking models](#benchmarking-models): five configurations in rotated order over three rounds, greedy with thinking off, with `cached_tokens` 0 in every request. Every request returned content.
+Measured on 2026-12-20 on an M5 Pro (20 GPU cores, 64 GB) with a source build of splash at commit `5ec5eb71`, the [splash 1.9.0](https://github.com/incoai/splash/releases/tag/1.9.0) release commit. Each model served alone with `--idle-release 30m --offline`, Qwen4 also with `--ple-memory off`. splash chose the drafts on its own: Inco's `incoai/Qwen4-35B-A3B-DFlash2` for Qwen4 and `meta-models/Muse-Glimmer-1.5-30B-assistant` for Glimmer. The method is the one in [Benchmarking models](#benchmarking-models): models in rotated order over several rounds, with `cached_tokens` 0 in every request. Every request returned content.
+
+The first table uses each model card's settings, from `bench/bench.py run --rounds 5 --recommended --max-tokens 16384 --long-max-tokens 8192 --timeout 1800`. Qwen4 ran at `high` reasoning effort and Glimmer at `xhigh`, each card's default. Sampling was splash's for each family, which matches the cards: temperature 1.0 and top_p 0.95 for both, top_k 20 for Qwen4 and 64 for Glimmer. All 120 requests finished below the token caps.
+
+| | Qwen4 Ora 3.5bpw, `high` | Glimmer `UD-Q4_K_XL`, `xhigh` | Glimmer `Q8_0`, `xhigh` |
+| --- | ---: | ---: | ---: |
+| Decode, all short prompts | 206 tok/s | 66 tok/s | 45 tok/s |
+| Range of round means | 197.9–225.2 | 62.1–68.3 | 44.9–47.5 |
+| Decode: prose / code / JSON | 152 / 223 / 233 | 73 / 59 / 72 | 53 / 41 / 54 |
+| Decode: file edit / math / SQL | 186 / 263 / 200 | 58 / 68 / 55 | 40 / 47 / 38 |
+| Reasoning tokens per short prompt | 998 | 2,201 | 2,253 |
+| Seconds per short answer | 8.8 s | 43.7 s | 60.8 s |
+| Decode after the 9K / 36K-source prompt | 155 / 162 | 64 / 65 | 46 / 49 |
+| Time to first token, 9K / 36K source | 2.5 s / 10.1 s | 10.7 s / 41.7 s | 11.0 s / 43.0 s |
+| Draft tokens per verify cycle, short / long prompts | 4.18 / 3.21 | 4.96 / 5.31 | 5.27 / 5.71 |
+
+Short-prompt decode here is 20% lower than in the greedy table below for Qwen4 and `UD-Q4_K_XL`, and 12% lower for `Q8_0`. The ratios between the models barely move: `UD-Q4_K_XL` runs at 32% of Qwen4's rate here and 31% greedy, and `Q8_0` at 22% and 20%. The outputs here are 4 to 7 times longer, 1.8K to 2.8K tokens against about 400. Qwen4's draft also yields fewer tokens a cycle here, 4.18 against 4.70. The cause of Glimmer's drop is not established, because its draft yield moved by 3% or less. After the long prompts Glimmer decodes faster here than greedy, 65 against 45 tok/s at 4 bits after the 36K-source prompt. On those requests its draft yield rose from 3.6 to 5.3 tokens a cycle at 4 bits and from 3.8 to 5.7 at 8 bits. Qwen4's stayed at 3.2, and its decode after the long prompts did not change.
+
+The second table is the greedy baseline, from `bench/bench.py run --rounds 3 --tuning`: greedy with thinking off over three rounds, with each Glimmer quant run twice, once with splash's defaults (bf16 activations) and once with `--activations auto`. Glimmer has no thinking-off mode. Its chat template takes `low`, `medium`, `high` or `xhigh`, so splash renders a request at `low` and opens the answer before any reasoning.
 
 | | Qwen4 Ora 3.5bpw | Glimmer `UD-Q4_K_XL` | Glimmer `Q8_0` | `UD-Q4_K_XL`, `--activations auto` | `Q8_0`, `--activations auto` |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -123,9 +141,10 @@ Glimmer's decode tracks the size of its weights: `Q8_0` holds 1.9 times the byte
 These numbers have limits:
 
 - The two families use different tokenizers. Glimmer reads the long prompts as 7.3K and 27.4K tokens, Qwen4 as 7.7K and 29.8K, so on this source a Glimmer token carries 6 to 9% more text and its tok/s understate its text rate by that much.
-- The run is three rounds on one Mac. Short-prompt decode moved between rounds by 8% for `UD-Q4_K_XL` and by 2 to 4% for the others. A VM, a type checker's language server, and a vector database stayed resident through the run, idle, and 7.3 to 7.7 GB of the 8 GB swap file was in use.
+- Both runs are on one Mac. Sampled, short-prompt decode moved between rounds by 14% for Qwen4, 10% for `UD-Q4_K_XL` and 6% for `Q8_0`. Greedy, it moved by 8% for `UD-Q4_K_XL` and by 2 to 4% for the others. A VM and a vector database stayed resident through both runs, idle, and 7.3 to 7.7 GB of the 8 GB swap file was in use.
+- Seconds per answer depend on the effort. `swift-ask` sends `high` to every model by default, which for Glimmer is one level below its card's `xhigh` and was not measured.
 - The build is a source build at the splash 1.9.0 release commit, not the packaged 1.9.0 binary. On splash 1.8.2 in a single round of the same benchmark, Qwen4 decoded the short prompts at 245 tok/s and prefilled the 36K-source prompt at 2,337 tok/s.
-- Qwen4 decoded the short prompts at 259 tok/s here and at 191 tok/s in [Against Unsloth's `UD-Q4_K_M`](#against-unsloths-ud-q4_k_m), and after the long prompts at 153 and 161 tok/s here against 245 and 232 there. That run used splash 1.8.0, a different script that took the median over requests, and long prompts of 8.9K and 36K tokens against 7.7K and 29.8K here, and it ran under a load average of 12 to 31. The load likely explains part of the short-prompt gap; the cause of the long-prompt gap is not established. Compare numbers within one table, not across the two.
+- Greedy, Qwen4 decoded the short prompts at 259 tok/s here and at 191 tok/s in [Against Unsloth's `UD-Q4_K_M`](#against-unsloths-ud-q4_k_m), and after the long prompts at 153 and 161 tok/s here against 245 and 232 there. That run used splash 1.8.0, a different script that took the median over requests, and long prompts of 8.9K and 36K tokens against 7.7K and 29.8K here, and it ran under a load average of 12 to 31. The load likely explains part of the short-prompt gap; the cause of the long-prompt gap is not established. Compare numbers within one table, not across the two.
 - Only speed was measured, not accuracy.
 
 ### Keeping the model current
