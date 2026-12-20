@@ -97,6 +97,37 @@ Both Ora builds decoded faster than the baseline in every round: 3.5bpw by 9 to 
 
 If splash's downloader stalls, `hf download oracomputing/Qwen4-35B-A3B-Ora-GGUF Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf mmproj-Qwen4-35B-A3B-BF16.gguf` fills the same Hugging Face cache, and splash reuses the files.
 
+### Against Muse Glimmer 1.5
+
+[Muse Glimmer 1.5 30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) is a dense model: every token reads all 30B parameters, where Qwen4 reads 3B. It is about a third of Qwen4's speed at Unsloth's 4-bit quant and a fifth at 8-bit, and the default model stays Qwen4.
+
+Measured on 2026-12-20 on an M5 Pro (20 GPU cores, 64 GB) with splash built from [incoai/splash#1340](https://github.com/incoai/splash/pull/1340) at commit `5ec5eb71`, the last part of the splash 1.9.0 stack, using `bench/bench.py run --rounds 3 --tuning`. Each model served alone with `--idle-release 30m --offline`, Qwen4 also with `--ple-memory off`. Each Glimmer quant ran twice, once with splash's defaults (bf16 activations) and once with `--activations auto`. splash chose the drafts on its own: Inco's `incoai/Qwen4-35B-A3B-DFlash2` for Qwen4 and `meta-models/Muse-Glimmer-1.5-30B-assistant` for Glimmer. The method is the one in [Benchmarking models](#benchmarking-models): five configurations in rotated order over three rounds, greedy with thinking off, with `cached_tokens` 0 in every request. Every request returned content.
+
+| | Qwen4 Ora 3.5bpw | Glimmer `UD-Q4_K_XL` | Glimmer `Q8_0` | `UD-Q4_K_XL`, `--activations auto` | `Q8_0`, `--activations auto` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decode, all short prompts | 259 tok/s | 82 tok/s | 51 tok/s | 82 tok/s | 51 tok/s |
+| Range of round means | 255.3–265.0 | 76.6–82.4 | 50.0–51.9 | 80.5–82.7 | 50.6–51.5 |
+| Decode: prose / code / JSON | 145 / 257 / 259 | 47 / 81 / 76 | 27 / 50 / 50 | 47 / 84 / 74 | 29 / 52 / 50 |
+| Decode: file edit / math / SQL | 354 / 306 / 240 | 113 / 85 / 86 | 72 / 58 / 49 | 115 / 85 / 86 | 72 / 56 / 48 |
+| Decode after the 9K / 36K-source prompt | 153 / 161 | 45 / 45 | 32 / 32 | 47 / 52 | 32 / 30 |
+| Cold prefill, 9K / 36K source | 3,224 / 3,043 tok/s | 681 / 653 tok/s | 667 / 636 tok/s | 696 / 684 tok/s | 759 / 722 tok/s |
+| Time to first token, 9K / 36K source | 2.4 s / 9.8 s | 10.7 s / 41.9 s | 10.9 s / 43.0 s | 10.4 s / 40.0 s | 9.6 s / 37.9 s |
+| Draft tokens per verify cycle | 4.70 | 5.12 | 5.12 | 5.13 | 5.13 |
+| Engine footprint, idle after load | 29 GiB | 21 GiB | 35 GiB | 21 GiB | 34 GiB |
+| Download, model, vision projector and draft | 28.7 GB | 25.1 GB | 39.0 GB | same files | same files |
+
+Glimmer's decode tracks the size of its weights: `Q8_0` holds 1.9 times the bytes of `UD-Q4_K_XL` and decodes 1.6 times slower. Its prefill does not: the two quants prefill within 3% of each other although their weights differ 1.9 times, which points to compute as the limit. The draft probably carries most of Glimmer's decode speed, at 5.12 tokens a verify cycle; without speculation, 51 tok/s at 8 bits would mean reading about 30 GB of weights 51 times a second. splash has no option to turn the draft off, so this was not measured.
+
+`--activations auto` makes `Q8_0` prefill 14% faster (636 to 722 tok/s on the 36K-source prompt, with round ranges of 626–638 and 718–722 that do not overlap), which cuts time to first token from 43.0 s to 37.9 s. It does not change `Q8_0` decode. For `UD-Q4_K_XL` it makes 36K-source prefill 5% faster (653 to 684 tok/s, round ranges 625–659 and 681–692) and leaves short-prompt decode within noise. Its rise from 45 to 52 tok/s after the 36K-source prompt is not consistent across rounds (44.9 to 51.9 tok/s with `auto`, 43.9 to 48.3 without). splash's start log shows why: on `Q8_0`, `auto` used int8 in prefill chunks of more than 64 rows and in attention queries over long histories, and on `UD-Q4_K_XL`, a K-quant, only in the attention queries.
+
+These numbers have limits:
+
+- The two families use different tokenizers. Glimmer reads the long prompts as 7.3K and 27.4K tokens, Qwen4 as 7.7K and 29.8K, so on this source a Glimmer token carries 6 to 9% more text and its tok/s understate its text rate by that much.
+- The run is three rounds on one Mac. Short-prompt decode moved between rounds by 8% for `UD-Q4_K_XL` and by 2 to 4% for the others. A VM, a type checker's language server, and a vector database stayed resident through the run, idle, and 7.3 to 7.7 GB of the 8 GB swap file was in use.
+- The build is an unreleased pull-request stack, and released splash may differ. On splash 1.8.2 in a single round of the same benchmark, Qwen4 decoded the short prompts at 245 tok/s and prefilled the 36K-source prompt at 2,337 tok/s.
+- Qwen4 decoded the short prompts at 259 tok/s here and at 191 tok/s in [Against Unsloth's `UD-Q4_K_M`](#against-unsloths-ud-q4_k_m), and after the long prompts at 153 and 161 tok/s here against 245 and 232 there. That run used splash 1.8.0, a different script that took the median over requests, and long prompts of 8.9K and 36K tokens against 7.7K and 29.8K here, and it ran under a load average of 12 to 31. The load likely explains part of the short-prompt gap; the cause of the long-prompt gap is not established. Compare numbers within one table, not across the two.
+- Only speed was measured, not accuracy.
+
 ### Keeping the model current
 
 `--offline` stops splash from contacting the Hugging Face Hub, so a server started with it never picks up a new draft or a new Ora revision. After upgrading splash, or when Ora publishes a new revision, run one start without `--offline` on a spare port, and press Ctrl+C once it prints Ready:
@@ -134,7 +165,7 @@ bench/bench.py run --rounds 3 --tuning                       # also the tuning e
 bench/bench.py report bench/results/DATE                     # reprint and save report.md
 ```
 
-`--splash PATH` runs a source checkout's `./splash` instead of the one on `PATH`, for example a pull request's build; the report records the checkout's commit. Compare models on the same splash build, since splash releases change speed too. Each request is greedy with thinking off. The short prompts are prose, code, JSON, a file edit, math, and SQL, capped at 512 tokens. The long prompts are about 9K and 36K tokens of this Python's standard-library source, behind a fresh nonce so no prefix cache holds them. Rates come from the server's own `timings`, and the report gives the median over rounds of each round's mean, plus the draft's tokens per cycle and acceptance. Results go to `bench/results/`, which git ignores. Quit other heavy work first: load on the Mac moved the baseline by 20% between rounds in the comparison above.
+`--splash PATH` runs a source checkout's `./splash` instead of the one on `PATH`, for example a pull request's build; the report records the checkout's commit. Compare models on the same splash build, since splash releases change speed too. Each request is greedy with thinking off. The short prompts are prose, code, JSON, a file edit, math, and SQL, capped at 512 tokens. The long prompts are this Python's standard-library source, sized for an estimated 9K and 36K tokens (Qwen4 reads them as 7.7K and 29.8K tokens, Glimmer as 7.3K and 27.4K), each behind a fresh nonce so no prefix cache holds them. Rates come from the server's own `timings`, and the report gives the median over rounds of each round's mean, plus the draft's tokens per cycle and acceptance. Results go to `bench/results/`, which git ignores. Quit other heavy work first: load on the Mac moved the baseline by 20% between rounds in the comparison above.
 
 ## Startup
 
