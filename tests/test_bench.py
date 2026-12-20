@@ -173,10 +173,7 @@ class BenchRunTest(unittest.TestCase):
         ]
         self.assertEqual(len(rows), 2 * 2 * 3)
         self.assertEqual({row["cached_tokens"] for row in rows}, {0})
-        report = (
-            (out / "report.md").read_text() if (out / "report.md").exists() else None
-        )
-        self.assertIsNone(report)  # run prints the report; `report` saves it
+        self.assertFalse((out / "report.md").exists())  # run prints; `report` saves
         self.assertIn(
             "| Decode, all short prompts (tok/s) | 190.0 | 40.0 |", result.stdout
         )

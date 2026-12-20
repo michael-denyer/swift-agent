@@ -24,8 +24,6 @@ requests of a category; the report gives the median over rounds.
 Python standard library only (3.9+), as swift-ask.
 """
 
-from __future__ import annotations
-
 import argparse
 import contextlib
 import hashlib
@@ -130,7 +128,7 @@ def http_json(url, body=None, timeout=30.0):
         method="GET" if body is None else "POST",
     )
     with DIRECT.open(request, timeout=timeout) as response:
-        return response.status, json.load(response)
+        return json.load(response)
 
 
 def ready(base):
@@ -152,7 +150,7 @@ def answering(base):
 
 
 def served_model(base):
-    _, data = http_json(f"{base}/v1/models")
+    data = http_json(f"{base}/v1/models")
     return data["data"][0]["id"]
 
 
@@ -166,7 +164,7 @@ def complete(base, model, text, max_tokens, timeout):
     }
     started = time.monotonic()
     try:
-        _, data = http_json(f"{base}/v1/chat/completions", body, timeout=timeout)
+        data = http_json(f"{base}/v1/chat/completions", body, timeout=timeout)
     except urllib.error.HTTPError as error:
         detail = error.read().decode(errors="replace")[:500]
         error.close()
@@ -175,7 +173,8 @@ def complete(base, model, text, max_tokens, timeout):
     timings = data.get("timings") or {}
     usage = data.get("usage") or {}
     speculation = (data.get("metrics") or {}).get("speculation") or {}
-    content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+    choice = (data.get("choices") or [{}])[0]
+    content = (choice.get("message") or {}).get("content")
     return {
         "wall_s": wall,
         "completion_tokens": usage.get("completion_tokens", timings.get("predicted_n")),
@@ -187,7 +186,7 @@ def complete(base, model, text, max_tokens, timeout):
         "draft_n": timings.get("draft_n"),
         "draft_accepted": timings.get("draft_n_accepted"),
         "cycles": speculation.get("cycles"),
-        "finish_reason": (data.get("choices") or [{}])[0].get("finish_reason"),
+        "finish_reason": choice.get("finish_reason"),
         "content_sha256": hashlib.sha256((content or "").encode()).hexdigest()[:16],
     }
 
@@ -294,20 +293,17 @@ def measure(base, short, long_prompts, args, log):
     for _ in range(args.warmup):
         complete(base, model, WARMUP_TEXT, 32, args.timeout)
     nonce = secrets.token_hex(6)
-    rows = []
     for prompt in short:
         text = f"[run {nonce}] {prompt['text']}"
         row = complete(base, model, text, args.max_tokens, args.timeout)
         row.update(category=prompt["category"], kind="short")
-        rows.append(row)
         log(row)
     for prompt in long_prompts if args.long else []:
         text = f"[run {nonce}]\n{stdlib_text(prompt['tokens'])}\n\n{prompt['question']}"
         row = complete(base, model, text, args.long_max_tokens, args.timeout)
         row.update(category=prompt["category"], kind="long")
-        rows.append(row)
         log(row)
-    return model, rows
+    return model
 
 
 def describe(row):
@@ -369,7 +365,7 @@ def cmd_run(args):
                 print(f"  Ready in {load_s:.0f} s", flush=True)
                 status = None
                 with contextlib.suppress(OSError, ValueError):
-                    status = http_json(f"{server.base}/status")[1]
+                    status = http_json(f"{server.base}/status")
 
                 def log(row, label=label, round_index=round_index):
                     row.update(label=label, round=round_index)
@@ -377,7 +373,7 @@ def cmd_run(args):
                         handle.write(json.dumps(row) + "\n")
                     print(describe(row), flush=True)
 
-                served, _ = measure(server.base, short, long_prompts, args, log)
+                served = measure(server.base, short, long_prompts, args, log)
                 with (out / "starts.jsonl").open("a") as handle:
                     handle.write(
                         json.dumps(
@@ -440,6 +436,7 @@ def cmd_variants(args):
     url = f"https://huggingface.co/api/models/{args.repo}/tree/main?recursive=true"
     with urllib.request.urlopen(url, timeout=30) as response:
         files = json.load(response)
+    stem = args.repo.split("/")[-1].removesuffix("-GGUF")
     sizes = {}
     for entry in files:
         path = entry.get("path", "")
@@ -448,7 +445,6 @@ def cmd_variants(args):
         name = path.rsplit("/", 1)[-1][: -len(".gguf")]
         variant = path.split("/", 1)[0] if "/" in path else name
         variant = re.sub(r"-\d{5}-of-\d{5}$", "", variant)
-        stem = args.repo.split("/")[-1].removesuffix("-GGUF")
         variant = variant.replace(stem + "-", "", 1)
         sizes[variant] = sizes.get(variant, 0) + (entry.get("size") or 0)
     for variant, size in sorted(sizes.items(), key=lambda item: item[1]):
