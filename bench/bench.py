@@ -169,6 +169,8 @@ def complete(base, model, text, max_tokens, timeout):
         detail = error.read().decode(errors="replace")[:500]
         error.close()
         raise BenchError(f"HTTP {error.code}: {detail}") from None
+    except OSError as error:  # a timeout or a dropped connection
+        raise BenchError(f"request failed: {error}") from None
     wall = time.monotonic() - started
     timings = data.get("timings") or {}
     usage = data.get("usage") or {}

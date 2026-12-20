@@ -254,6 +254,17 @@ class BenchUnitTest(unittest.TestCase):
         self.assertEqual(bench.rotated([1, 2, 3], 1), [2, 3, 1])
         self.assertEqual(bench.rotated([1, 2, 3], 5), [3, 1, 2])
 
+    def test_a_request_that_times_out_fails_its_model(self):
+        # --keep-going skips a model only on BenchError.
+        import socket
+
+        with socket.socket() as silent:
+            silent.bind(("127.0.0.1", 0))
+            silent.listen()
+            base = f"http://127.0.0.1:{silent.getsockname()[1]}"
+            with self.assertRaises(bench.BenchError):
+                bench.complete(base, "m", "hi", 8, 0.2)
+
     def test_long_prompts_share_no_cacheable_prefix(self):
         # The shorter long prompt's source is a prefix of the longer one's,
         # so only a per-request nonce keeps the second from hitting the cache.
