@@ -46,7 +46,7 @@ swift-ask --status
 swift-ask --stop
 ```
 
-The prompt comes from `--prompt-file PATH` (a regular, non-symlink file), a positional argument, or stdin when neither is given. Only the answer goes to stdout; timing and errors go to stderr. The model's thinking is dropped from the output. The default effort is `high` (Qwen4's standard reasoning level; Qwen4 takes `low`, `high`, and `xhigh`, and splash maps `medium` to `high`, `minimal` to `low`, and `max` to `xhigh`), and the default token budget is 32768, including thinking. `--thinking-budget N` caps thinking tokens before splash closes the think block so the model still writes its answer. `--no-think` disables thinking and applies Qwen4's published non-thinking sampling (`temperature=0.7`, `top_p=0.8`, `presence_penalty=1.5`); thinking requests use splash's Qwen defaults (`temperature=1.0`, `top_p=0.95`, `top_k=20`).
+The prompt comes from `--prompt-file PATH` (a regular, non-symlink file), a positional argument, or stdin when neither is given. Only the answer goes to stdout; timing and errors go to stderr. The model's thinking is dropped from the output. The default effort is `high` (Qwen4's standard reasoning level; Qwen4 takes `low`, `high`, and `xhigh`, and splash maps `medium` to `high`, `minimal` to `low`, and `max` to `xhigh`), and the default token budget is 32768, including thinking. `--thinking-budget N` caps thinking tokens before splash closes the think block so the model still writes its answer. `--no-think` disables thinking and, when the served model's id names Qwen, applies Qwen4's published non-thinking sampling (`temperature=0.7`, `top_p=0.8`, `presence_penalty=1.5`); other families, such as Muse Glimmer, on which a presence penalty makes the model write stray tag text, keep splash's defaults from their own generation config. Thinking requests use splash's family defaults (`temperature=1.0`, `top_p=0.95`, `top_k=20` for Qwen).
 
 `--image PATH` attaches an image file to the prompt, and it can be repeated. `swift-ask` reads each file before it starts the server and stops with an error when a file is missing or its extension is not an image type. splash loads the model's vision projector at start. Ora's model card says Ora did not evaluate vision; on 2026-12-12 the 3.5bpw build read the host and port in this repository's architecture diagram correctly.
 
@@ -122,6 +122,20 @@ To use that model from Claude Code, start a new Claude Code session from the sam
 
 Use a distinct `SWIFT_HOME` **and** `SWIFT_PORT` for each server if you keep several models running, and pass the same settings to its requests, `--status`, and `--stop` commands.
 
+### Benchmarking models
+
+`bench/bench.py` measures decode speed for the models in `bench/models.json`, one server at a time, on a port of its own (8123), so a running `swift-ask` server on 8000 is not touched. It needs only Python 3, like `swift-ask`. Run it from a terminal, not through Claude Code, because the first downloads take longer than its Bash timeout.
+
+```bash
+bench/bench.py variants unsloth/Muse-Glimmer-1.5-30B-GGUF   # check the REPO:VARIANT names
+bench/bench.py prefetch                                      # download each model and start it once
+bench/bench.py run --rounds 3                                # measure, offline, in rotated order
+bench/bench.py run --rounds 3 --tuning                       # also the tuning entries
+bench/bench.py report bench/results/DATE                     # reprint and save report.md
+```
+
+`--splash PATH` runs a source checkout's `./splash` instead of the one on `PATH`, for example a pull request's build; the report records the checkout's commit. Compare models on the same splash build, since splash releases change speed too. Each request is greedy with thinking off. The short prompts are prose, code, JSON, a file edit, math, and SQL, capped at 512 tokens. The long prompts are about 9K and 36K tokens of this Python's standard-library source, behind a fresh nonce so no prefix cache holds them. Rates come from the server's own `timings`, and the report gives the median over rounds of each round's mean, plus the draft's tokens per cycle and acceptance. Results go to `bench/results/`, which git ignores. Quit other heavy work first: load on the Mac moved the baseline by 20% between rounds in the comparison above.
+
 ## Startup
 
 The first start downloads the model into the Hugging Face Hub cache, so the ready wait is 60 minutes. With cached weights, the 3.5bpw build reached Ready in about 35 seconds on its first load on 2026-12-12; later starts depend on whether the weights are still in the file cache. splash releases the weights after 10 idle minutes, or after `--idle-release` if set, and reloads them on the next request.
@@ -132,6 +146,7 @@ The first start downloads the model into the Hugging Face Hub cache, so the read
 - `swift-ask` is the client and launcher. Python standard library only.
 - `install.sh` links the Swift launcher and agent definition into place.
 - `assets/swift-architecture.png` illustrates the request and startup flow.
+- `bench/` holds the speed benchmark: `bench.py`, the models it serves (`models.json`), and its prompts (`prompts.json`).
 - `tests/` holds the unit tests, run with `python3 -m unittest discover -s tests`. CI runs them, and runs the pre-commit hooks (private-key detection, ruff, ty, markdownlint) over all files; `prek run --all-files` does the same locally. The gitleaks hook checks staged changes on commit, and the Secret scan workflow scans each push's commits.
 
 ## Limits

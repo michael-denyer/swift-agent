@@ -873,7 +873,9 @@ class ServeArgsAndRequestTests(unittest.TestCase):
             self.mod._matches_server_command(argv, self.mod.MODEL, self.mod.PORT)
         )
 
-    def _request_body(self, effort, thinking_budget=None):
+    def _request_body(
+        self, effort, thinking_budget=None, model="oracomputing/Qwen4-35B-A3B-GGUF:Q4"
+    ):
         reply = io.BytesIO(
             json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
         )
@@ -883,7 +885,7 @@ class ServeArgsAndRequestTests(unittest.TestCase):
             self.mod.LOCAL_OPENER, "open", return_value=response
         ) as opened:
             self.mod.ask(
-                "m", "hello", None, effort, 64, thinking_budget=thinking_budget
+                model, "hello", None, effort, 64, thinking_budget=thinking_budget
             )
         return json.loads(opened.call_args.args[0].data)
 
@@ -894,6 +896,14 @@ class ServeArgsAndRequestTests(unittest.TestCase):
             (body["temperature"], body["top_p"], body["presence_penalty"]),
             (0.7, 0.8, 1.5),
         )
+
+    def test_no_think_leaves_other_families_sampling_to_splash(self):
+        body = self._request_body(
+            "none", model="unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0"
+        )
+        self.assertEqual(body["reasoning_effort"], "none")
+        for key in ("temperature", "top_p", "presence_penalty"):
+            self.assertNotIn(key, body)
 
     def test_thinking_requests_leave_sampling_to_splash(self):
         body = self._request_body("high")
