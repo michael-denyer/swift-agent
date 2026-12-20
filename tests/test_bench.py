@@ -187,6 +187,25 @@ class BenchRunTest(unittest.TestCase):
         self.assertEqual(saved.returncode, 0, saved.stderr)
         self.assertIn("splash 9.9.9-test", (out / "report.md").read_text())
 
+        files = {path.name: path.read_bytes() for path in out.iterdir()}
+        calls = self.calls.read_text()
+        again = self.run_bench(
+            "run",
+            "--splash", str(self.splash),
+            "--config", str(self.config),
+            "--prompts", str(self.prompts),
+            "--port", str(free_port()),
+            "--out", str(out),
+            "--rounds", "1",
+            "--settle", "0",
+        )  # fmt: skip
+        self.assertEqual(again.returncode, 1, again.stdout)
+        self.assertIn("already holds files", again.stderr)
+        self.assertEqual(
+            {path.name: path.read_bytes() for path in out.iterdir()}, files
+        )
+        self.assertEqual(self.calls.read_text(), calls)
+
     def test_prefetch_starts_each_model_once_online(self):
         result = self.run_bench(
             "prefetch",

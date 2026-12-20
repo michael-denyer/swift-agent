@@ -332,6 +332,9 @@ def cmd_run(args):
     common, models = load_config(args.config, args.only, args.tuning)
     short, long_prompts = load_prompts(args.prompts)
     out = Path(args.out or DEFAULT_RESULTS / time.strftime("%Y%m%d-%H%M%S"))
+    # Rows append and rounds restart at zero, so a rerun would pool with the old one.
+    if out.is_dir() and any(out.iterdir()):
+        raise BenchError(f"{out} already holds files; pass a new or empty --out")
     out.mkdir(parents=True, exist_ok=True)
     splash = splash_command(args.splash)
     meta = {
