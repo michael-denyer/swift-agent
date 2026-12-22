@@ -1,12 +1,15 @@
 """Tests for bench/bench.py against a fake `splash serve`."""
 
+import contextlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -26,7 +29,7 @@ spec.loader.exec_module(bench)
 FAKE_SPLASH = textwrap.dedent(
     """\
     #!/usr/bin/env python3
-    import http.server, json, os, signal, sys
+    import http.server, json, os, signal, sys, time
     argv = sys.argv[1:]
     with open(os.environ["CALLS"], "a") as f:
         f.write(json.dumps(argv) + "\\n")
@@ -35,6 +38,10 @@ FAKE_SPLASH = textwrap.dedent(
     model = argv[argv.index("--model") + 1]
     port = int(argv[argv.index("--port") + 1])
     rate = 40.0 if "Glimmer" in model else 190.0
+    fault = os.environ.get("FAULT") if "Glimmer" in model else None
+    if "PIDS" in os.environ:
+        with open(os.environ["PIDS"], "a") as f:
+            f.write(f"{os.getpid()}\\n")
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def send(self, body):
@@ -44,6 +51,10 @@ FAKE_SPLASH = textwrap.dedent(
             self.send_header("Content-Length", str(len(data)))
             self.end_headers(); self.wfile.write(data)
         def do_GET(self):
+            if self.path == "/v1/models" and fault == "cut-off":
+                self.send_response(200)
+                self.send_header("Content-Length", "99")
+                self.end_headers(); self.wfile.write(b"{"); return
             if self.path == "/ready": self.send({"ready": True})
             elif self.path == "/v1/models": self.send({"data": [{"id": model}]})
             elif self.path == "/status": self.send({"model": model})
@@ -53,6 +64,11 @@ FAKE_SPLASH = textwrap.dedent(
             settings = {k: body.get(k) for k in ("temperature", "reasoning_effort")}
             with open(os.environ["BODIES"], "a") as f:
                 f.write(json.dumps(settings) + "\\n")
+            content = body["messages"][0]["content"]
+            if fault == "second-prompt" and content.endswith("] c"):
+                self.send_error(500); return
+            if fault == "hang":
+                time.sleep(120)
             n = min(body["max_tokens"], 100)
             thought = 0 if body["reasoning_effort"] == "none" else n // 2
             prompt = len(body["messages"][0]["content"]) // 3
@@ -79,6 +95,30 @@ def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def kill_recorded(path):
+    if path.exists():
+        for pid in path.read_text().split():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid), signal.SIGKILL)
+
+
+def wait_until(check, timeout=30):
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 class BenchRunTest(unittest.TestCase):
@@ -132,8 +172,25 @@ class BenchRunTest(unittest.TestCase):
             )
         )
 
-    def run_bench(self, *args):
-        env = dict(os.environ, CALLS=str(self.calls), BODIES=str(self.bodies))
+    def bench_env(self, **extra):
+        return dict(os.environ, CALLS=str(self.calls), BODIES=str(self.bodies), **extra)
+
+    def run_args(self, out, *extra):
+        return [
+            "run",
+            "--splash", str(self.splash),
+            "--config", str(self.config),
+            "--prompts", str(self.prompts),
+            "--port", str(free_port()),
+            "--out", str(out),
+            "--rounds", "1",
+            "--warmup", "0",
+            "--settle", "0",
+            *extra,
+        ]  # fmt: skip
+
+    def run_bench(self, *args, **extra):
+        env = self.bench_env(**extra)
         return subprocess.run(
             [sys.executable, str(BENCH_PATH), *args],
             capture_output=True,
@@ -273,7 +330,7 @@ class BenchRunTest(unittest.TestCase):
             for _ in range(50):
                 if bench.answering(f"http://127.0.0.1:{port}"):
                     break
-                bench.time.sleep(0.1)
+                time.sleep(0.1)
             result = self.run_bench(
                 "run",
                 "--splash", str(self.splash),
@@ -288,6 +345,97 @@ class BenchRunTest(unittest.TestCase):
             other.wait()
         self.assertEqual(result.returncode, 1)
         self.assertIn("already answers", result.stderr)
+
+    def test_keep_going_skips_a_model_whose_reply_is_cut_off(self):
+        out = self.tmp / "cut-off"
+        result = self.run_bench(*self.run_args(out, "--keep-going"), FAULT="cut-off")
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("glimmer failed", result.stderr)
+        self.assertIn(
+            "| Decode, all short prompts (tok/s) | 190.0 | - |", result.stdout
+        )
+
+    def test_a_round_that_did_not_finish_is_left_out_of_the_report(self):
+        out = self.tmp / "partial"
+        result = self.run_bench(
+            *self.run_args(out, "--keep-going"), FAULT="second-prompt"
+        )
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertIn(
+            "| Decode, all short prompts (tok/s) | 190.0 | - |", result.stdout
+        )
+        self.assertIn("Left out 1 request(s)", result.stdout)
+
+    def test_every_model_failing_reports_without_a_traceback(self):
+        out = self.tmp / "none"
+        result = self.run_bench(
+            *self.run_args(out, "--keep-going", "--only", "glimmer"), FAULT="cut-off"
+        )
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_splash_that_cannot_start_is_reported_without_a_traceback(self):
+        args = self.run_args(self.tmp / "missing")
+        args[args.index("--splash") + 1] = str(self.tmp / "no-such-splash")
+        result = self.run_bench(*args)
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("cannot start splash", result.stderr)
+
+    def test_sigterm_stops_the_server(self):
+        pids = self.tmp / "pids"
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                str(BENCH_PATH),
+                *self.run_args(self.tmp / "term", "--only", "glimmer"),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=self.bench_env(FAULT="hang", PIDS=str(pids)),
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.addCleanup(kill_recorded, pids)
+        self.assertTrue(wait_until(self.bodies.exists), "no request arrived")
+        process.terminate()
+        self.assertEqual(process.wait(timeout=60), 130)
+        self.assertFalse(alive(int(pids.read_text().split()[0])))
+
+    def test_stop_kills_a_child_that_outlives_the_launcher(self):
+        child_pid = self.tmp / "child.pid"
+        launcher = self.tmp / "launcher.py"
+        # The launcher exits at once, as on a crash, and leaves a child that
+        # ignores Ctrl+C.
+        launcher.write_text(
+            textwrap.dedent(
+                f"""\
+                import subprocess, sys
+                child = subprocess.Popen([sys.executable, "-c",
+                    "import signal, time; "
+                    "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+                    "open({str(child_pid)!r}, 'w').write('up'); time.sleep(120)"])
+                open({str(child_pid) + ".n"!r}, "w").write(str(child.pid))
+                """
+            )
+        )
+        server = bench.Server(
+            [sys.executable, str(launcher)],
+            "m",
+            [],
+            free_port(),
+            self.tmp / "server.log",
+            online=True,
+        )
+        server.stop_steps = ((signal.SIGINT, 0.5), (signal.SIGKILL, 5))
+        with self.assertRaises(bench.BenchError):
+            server.start(30)
+        self.addCleanup(kill_recorded, Path(f"{child_pid}.n"))
+        self.assertTrue(wait_until(child_pid.exists), "the child never started")
+        pid = int(Path(f"{child_pid}.n").read_text())
+        server.stop()
+        self.assertTrue(wait_until(lambda: not alive(pid)), "the child survived")
 
 
 class BenchUnitTest(unittest.TestCase):

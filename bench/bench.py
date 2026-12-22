@@ -21,7 +21,9 @@ Rates are the server's own `timings`: decode tok/s is `predicted_per_second`
 `prompt_per_second` (uncached prompt tokens over the time to the first
 emission), and the draft's yield per cycle is 1 + accepted / cycles where the
 server reports cycles. Each round's figure for a model is the mean over its
-requests of a category; the report gives the median over rounds.
+requests of a category; the report gives the median over rounds. It leaves out
+a round that did not finish, and a run in which a model failed exits with
+status 1.
 
 Python standard library only (3.9+), as swift-ask.
 """
@@ -29,6 +31,7 @@ Python standard library only (3.9+), as swift-ask.
 import argparse
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -129,8 +132,16 @@ def http_json(url, body=None, timeout=30.0):
         headers={"Content-Type": "application/json"},
         method="GET" if body is None else "POST",
     )
-    with DIRECT.open(request, timeout=timeout) as response:
-        return json.load(response)
+    try:
+        with DIRECT.open(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode(errors="replace")[:500]
+        error.close()
+        raise BenchError(f"HTTP {error.code}: {detail}") from None
+    # A timeout, a dropped or cut-off reply, or one that is not JSON.
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise BenchError(f"request failed: {error}") from None
 
 
 def ready(base):
@@ -167,14 +178,7 @@ def complete(base, model, text, max_tokens, timeout, effort=None):
     else:  # no sampling fields, so splash applies the family's published ones
         body.update(reasoning_effort=effort)
     started = time.monotonic()
-    try:
-        data = http_json(f"{base}/v1/chat/completions", body, timeout=timeout)
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode(errors="replace")[:500]
-        error.close()
-        raise BenchError(f"HTTP {error.code}: {detail}") from None
-    except OSError as error:  # a timeout or a dropped connection
-        raise BenchError(f"request failed: {error}") from None
+    data = http_json(f"{base}/v1/chat/completions", body, timeout=timeout)
     wall = time.monotonic() - started
     timings = data.get("timings") or {}
     usage = data.get("usage") or {}
@@ -205,6 +209,8 @@ def complete(base, model, text, max_tokens, timeout, effort=None):
 
 class Server:
     """One `splash serve` process group, started and stopped by this script."""
+
+    stop_steps = ((signal.SIGINT, 30), (signal.SIGINT, 15), (signal.SIGKILL, 10))
 
     def __init__(self, splash, model, args, port, log_path, online):
         self.base = f"http://127.0.0.1:{port}"
@@ -238,15 +244,19 @@ class Server:
         log.write(f"\n$ {' '.join(self.command)}\n".encode())
         log.flush()
         started = time.monotonic()
-        self.process = subprocess.Popen(
-            self.command,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-        )
-        log.close()
+        try:
+            self.process = subprocess.Popen(
+                self.command,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as error:
+            raise BenchError(f"cannot start splash: {error}") from None
+        finally:
+            log.close()
         while time.monotonic() - started < timeout:
             if self.process.poll() is not None:
                 raise BenchError(
@@ -265,22 +275,30 @@ class Server:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(self.process.pid, signum)
 
+    def running(self):
+        """Whether anything in the process group is still alive."""
+        if self.process is None:
+            return False
+        self.process.poll()  # an unreaped launcher would still count
+        try:
+            os.killpg(self.process.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return False
+        return True
+
     def stop(self):
         """Ctrl+C stops serving and a second stops the engine, as at a
-        terminal; a group that outlives both is killed."""
-        if self.process is None or self.process.poll() is not None:
+        terminal; whatever of the group outlives both is killed, even when
+        the launcher has already exited."""
+        if self.process is None:
             return
-        for signum, wait in (
-            (signal.SIGINT, 30),
-            (signal.SIGINT, 15),
-            (signal.SIGKILL, 10),
-        ):
-            self.signal(signum)
-            try:
-                self.process.wait(timeout=wait)
+        for signum, wait in self.stop_steps:
+            if not self.running():
                 break
-            except subprocess.TimeoutExpired:
-                continue
+            self.signal(signum)
+            deadline = time.monotonic() + wait
+            while self.running() and time.monotonic() < deadline:
+                time.sleep(0.1)
         # The engine is a child of the launcher; wait for the port to close.
         deadline = time.monotonic() + 30
         while answering(self.base) and time.monotonic() < deadline:
@@ -368,6 +386,7 @@ def cmd_run(args):
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
     results = out / "requests.jsonl"
+    failed = 0
     print(f"writing {out}", flush=True)
     for round_index in range(args.rounds):
         for spec in rotated(models, round_index):
@@ -385,7 +404,7 @@ def cmd_run(args):
                 load_s = server.start(args.ready_timeout)
                 print(f"  Ready in {load_s:.0f} s", flush=True)
                 status = None
-                with contextlib.suppress(OSError, ValueError):
+                with contextlib.suppress(BenchError):
                     status = http_json(f"{server.base}/status")
 
                 def log(row, label=label, round_index=round_index):
@@ -410,6 +429,7 @@ def cmd_run(args):
                         + "\n"
                     )
             except BenchError as error:
+                failed += 1
                 print(f"  {label} failed: {error}", file=sys.stderr, flush=True)
                 if not args.keep_going:
                     return 1
@@ -418,7 +438,7 @@ def cmd_run(args):
             time.sleep(args.settle)
     print()
     print(report(out))
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_prefetch(args):
@@ -501,12 +521,20 @@ def fmt(value, digits=0, suffix=""):
     return "-" if value is None else f"{value:,.{digits}f}{suffix}"
 
 
+def read_jsonl(path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
 def report(out):
     out = Path(out)
     meta = json.loads((out / "meta.json").read_text())
-    rows = [
-        json.loads(line) for line in (out / "requests.jsonl").read_text().splitlines()
-    ]
+    recorded = read_jsonl(out / "requests.jsonl")
+    # A round is in starts.jsonl only once all its requests returned.
+    starts = read_jsonl(out / "starts.jsonl")
+    finished = {(s["label"], s["round"]) for s in starts}
+    rows = [row for row in recorded if (row["label"], row["round"]) in finished]
     labels = [model["label"] for model in meta["models"]]
     longs = sorted({row["category"] for row in rows if row["kind"] == "long"})
     shorts = [
@@ -587,11 +615,6 @@ def report(out):
             for x in labels
         ],
     )
-    starts = []
-    with contextlib.suppress(OSError):
-        starts = [
-            json.loads(s) for s in (out / "starts.jsonl").read_text().splitlines()
-        ]
     line(
         "Start to Ready (median)",
         [
@@ -603,6 +626,11 @@ def report(out):
         r for r in rows if r["kind"] == "long" and (r.get("cached_tokens") or 0) > 0
     ]
     notes = []
+    if len(recorded) > len(rows):
+        notes.append(
+            f"- Left out {len(recorded) - len(rows)} request(s) from rounds that"
+            " did not finish."
+        )
     if cached:
         notes.append(
             f"- {len(cached)} long request(s) hit a prefix cache, so their prefill is not cold."
@@ -746,7 +774,9 @@ def parse_args(argv=None):
         help="let splash ask the Hub at each start (default: --offline after prefetch)",
     )
     run.add_argument(
-        "--keep-going", action="store_true", help="skip a model that fails"
+        "--keep-going",
+        action="store_true",
+        help="skip a model that fails; the run still exits 1",
     )
     run.add_argument(
         "--recommended",
@@ -772,6 +802,12 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def interrupt(signum, _frame):
+    # Ignored from here on, so that a repeat cannot cut the cleanup short.
+    signal.signal(signum, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 def main(argv=None):
     args = parse_args(argv)
     try:
@@ -785,4 +821,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # splash runs in its own session, so only this script's cleanup stops it.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) != signal.SIG_IGN:  # as under nohup
+            signal.signal(signum, interrupt)
     sys.exit(main())
