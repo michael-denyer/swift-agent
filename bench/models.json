@@ -1,0 +1,37 @@
+{
+  "common_args": ["--idle-release", "30m"],
+  "models": [
+    {
+      "label": "qwen4-ora-3.5bpw",
+      "model": "oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw",
+      "args": ["--ple-memory", "off"],
+      "effort": "high"
+    },
+    {
+      "label": "glimmer-unsloth-q4",
+      "model": "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL",
+      "args": [],
+      "effort": "xhigh"
+    },
+    {
+      "label": "glimmer-unsloth-q8",
+      "model": "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
+      "args": [],
+      "effort": "xhigh"
+    }
+  ],
+  "tuning": [
+    {
+      "label": "glimmer-unsloth-q4+int8act",
+      "model": "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL",
+      "args": ["--activations", "auto"],
+      "effort": "xhigh"
+    },
+    {
+      "label": "glimmer-unsloth-q8+int8act",
+      "model": "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
+      "args": ["--activations", "auto"],
+      "effort": "xhigh"
+    }
+  ]
+}

@@ -659,9 +659,11 @@ def ask(
         "max_tokens": max_tokens,
         "reasoning_effort": effort,
     }
-    if effort == "none":
-        # Qwen4's published non-thinking sampling preset (thinking mode uses
+    if effort == "none" and "qwen" in model.lower():
+        # Qwen's published non-thinking sampling preset (thinking mode uses
         # splash's family defaults: temperature 1.0, top_p 0.95, top_k 20).
+        # Other families keep splash's family defaults: splash's API docs
+        # warn that penalties can make Muse Glimmer write stray call tags.
         payload.update({"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5})
     if thinking_budget is not None:
         payload["thinking_token_budget"] = thinking_budget
