@@ -782,6 +782,7 @@ class AgentDocSecurityTests(unittest.TestCase):
         self.assertNotIn('mktemp "${TMPDIR:-/tmp}/swift-prompt.XXXXXX"', content)
         self.assertIn("$prompt_dir/prompt.txt", content)
         self.assertIn('rm -rf -- "$prompt_dir"', content)
+        self.assertIn("rm -rf -- '<dir from mktemp>'", content)
 
 
 class ServeArgsAndRequestTests(unittest.TestCase):
