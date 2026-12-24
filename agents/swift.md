@@ -40,7 +40,7 @@ Flags:
 
 - `--prompt-file PATH` to read the prompt from a regular, non-symlink file without passing it through a shell.
 - `--effort high` is the default and Qwen4's standard reasoning level. Use `--effort low` for lighter tasks, or `--effort xhigh` for hard reasoning, math, or code. `max`, `medium`, and `minimal` also exist (on Qwen4, splash maps `medium` to `high`, `minimal` to `low`, and `max` to `xhigh`).
-- `--no-think` for extraction, reformatting, or one-line answers (on Qwen models it uses Qwen4's non-thinking sampling: `temperature=0.7`, `top_p=0.8`, `presence_penalty=1.5`).
+- `--no-think` for extraction, reformatting, or one-line answers (when the served model's id contains `qwen`, it uses Qwen4's non-thinking sampling: `temperature=0.7`, `top_p=0.8`, `presence_penalty=1.5`).
 - `--max-tokens N` when the task needs a larger or smaller budget. Default 32768, thinking included (consider 65536 with `--effort xhigh`).
 - `--thinking-budget N` to cap thinking tokens before the model closes its think block and answers.
 - `--system TEXT` to set a system prompt.
@@ -49,4 +49,4 @@ Flags:
 
 Run `swift-ask --status` with the same environment to identify the served model. Return the model's answer verbatim, under a first line that says `Local model (<served model id>):`. Label the model only with its served id. Do not correct it, extend it, or answer in its place. If you see a mistake, say so in a separate line after the answer, labelled as your own note.
 
-If `swift-ask` exits nonzero, return its stderr verbatim and stop. Retry once only in two cases: when the error says the token budget ran out, with a larger `--max-tokens`, and when the server is serving without vision, after `swift-ask --stop`.
+If `swift-ask` exits nonzero, return its stderr verbatim and stop. Retry once only in two cases: when the error says the token budget ran out, with a larger `--max-tokens`, and when the server is serving without vision, after `swift-ask --stop`. To retry, repeat steps 1 to 3 with a new directory, because step 3 deletes the prompt when it exits.

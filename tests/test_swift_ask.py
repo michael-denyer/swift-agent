@@ -783,6 +783,8 @@ class AgentDocSecurityTests(unittest.TestCase):
         self.assertIn("$prompt_dir/prompt.txt", content)
         self.assertIn('rm -rf -- "$prompt_dir"', content)
         self.assertIn("rm -rf -- '<dir from mktemp>'", content)
+        # Step 3 deletes the prompt on exit, so a retry has to write it again.
+        self.assertIn("repeat steps 1 to 3", content)
 
 
 class ServeArgsAndRequestTests(unittest.TestCase):
