@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -51,8 +52,8 @@ FAKE_SPLASH = textwrap.dedent(
             self.send_header("Content-Length", str(len(data)))
             self.end_headers(); self.wfile.write(data)
         def do_GET(self):
-            if self.path == "/v1/models" and fault == "cut-off":
-                self.send_response(200)
+            if self.path == "/v1/models" and fault in ("cut-off", "cut-off error"):
+                self.send_response(200 if fault == "cut-off" else 500)
                 self.send_header("Content-Length", "99")
                 self.end_headers(); self.wfile.write(b"{"); return
             if self.path == "/ready": self.send({"ready": True})
@@ -61,7 +62,8 @@ FAKE_SPLASH = textwrap.dedent(
             else: self.send_error(404)
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            settings = {k: body.get(k) for k in ("temperature", "reasoning_effort")}
+            settings = {k: v for k, v in body.items()
+                        if k not in ("messages", "model", "max_tokens")}
             with open(os.environ["BODIES"], "a") as f:
                 f.write(json.dumps(settings) + "\\n")
             content = body["messages"][0]["content"]
@@ -124,6 +126,7 @@ def wait_until(check, timeout=30):
 class BenchRunTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.splash = self.tmp / "splash"
         self.splash.write_text(
             FAKE_SPLASH.replace("/usr/bin/env python3", sys.executable)
@@ -196,6 +199,7 @@ class BenchRunTest(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
+            cwd=self.tmp,
             timeout=120,
             check=False,
         )
@@ -292,10 +296,9 @@ class BenchRunTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         bodies = [json.loads(line) for line in self.bodies.read_text().splitlines()]
         self.assertEqual(
-            sorted(body["reasoning_effort"] for body in bodies),
-            ["high"] * 3 + ["xhigh"] * 3,
+            sorted(bodies, key=lambda body: body["reasoning_effort"]),
+            [{"reasoning_effort": "high"}] * 3 + [{"reasoning_effort": "xhigh"}] * 3,
         )
-        self.assertEqual({body["temperature"] for body in bodies}, {None})
         self.assertIn("each model's recommended effort", result.stdout)
         self.assertIn("| Reasoning tokens, short prompts | 50 | 50 |", result.stdout)
 
@@ -327,10 +330,8 @@ class BenchRunTest(unittest.TestCase):
             env=env,
         )
         try:
-            for _ in range(50):
-                if bench.answering(f"http://127.0.0.1:{port}"):
-                    break
-                time.sleep(0.1)
+            base = f"http://127.0.0.1:{port}"
+            self.assertTrue(wait_until(lambda: bench.answering(base)), "no server")
             result = self.run_bench(
                 "run",
                 "--splash", str(self.splash),
@@ -347,14 +348,31 @@ class BenchRunTest(unittest.TestCase):
         self.assertIn("already answers", result.stderr)
 
     def test_keep_going_skips_a_model_whose_reply_is_cut_off(self):
-        out = self.tmp / "cut-off"
-        result = self.run_bench(*self.run_args(out, "--keep-going"), FAULT="cut-off")
-        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
-        self.assertNotIn("Traceback", result.stderr)
-        self.assertIn("glimmer failed", result.stderr)
-        self.assertIn(
-            "| Decode, all short prompts (tok/s) | 190.0 | - |", result.stdout
+        for fault in ("cut-off", "cut-off error"):
+            with self.subTest(fault):
+                result = self.run_bench(
+                    *self.run_args(self.tmp / fault, "--keep-going"), FAULT=fault
+                )
+                self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("glimmer failed", result.stderr)
+                self.assertIn(
+                    "| Decode, all short prompts (tok/s) | 190.0 | - |", result.stdout
+                )
+                self.assertIn("glimmer finished 0 of 1 rounds", result.stdout)
+
+    def test_a_relative_splash_path_runs_that_launcher(self):
+        elsewhere = self.tmp / "on-path" / "splash"
+        elsewhere.parent.mkdir()
+        elsewhere.write_text("#!/bin/sh\nexit 1\n")
+        elsewhere.chmod(0o755)
+        args = self.run_args(self.tmp / "relative", "--only", "qwen", "--no-long")
+        args[args.index("--splash") + 1] = "./splash"
+        result = self.run_bench(
+            *args, PATH=f"{elsewhere.parent}{os.pathsep}{os.environ['PATH']}"
         )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("splash 9.9.9-test", result.stdout)
 
     def test_a_round_that_did_not_finish_is_left_out_of_the_report(self):
         out = self.tmp / "partial"
@@ -437,6 +455,116 @@ class BenchRunTest(unittest.TestCase):
         server.stop()
         self.assertTrue(wait_until(lambda: not alive(pid)), "the child survived")
 
+    def test_an_interrupt_during_stop_still_kills_the_server(self):
+        server = bench.Server(
+            ["unused"], "m", [], free_port(), self.tmp / "server.log", online=True
+        )
+        server.stop_steps = ((signal.SIGINT, 1), (signal.SIGKILL, 5))
+        started = self.tmp / "started"
+        code = (
+            "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+            f"open({str(started)!r}, 'w').close(); time.sleep(120)"
+        )
+        server.process = subprocess.Popen(
+            [sys.executable, "-c", code], start_new_session=True
+        )
+        self.addCleanup(server.process.wait)
+        self.addCleanup(server.process.kill)
+        self.assertTrue(wait_until(started.exists), "the server never started")
+        for signum, handler in (
+            (signal.SIGINT, signal.default_int_handler),
+            (signal.SIGALRM, lambda *_: os.kill(os.getpid(), signal.SIGINT)),
+        ):
+            self.addCleanup(signal.signal, signum, signal.signal(signum, handler))
+        signal.setitimer(signal.ITIMER_REAL, 0.2)
+        with self.assertRaises(KeyboardInterrupt):
+            server.stop()
+        self.assertIsNotNone(server.process.poll(), "the server survived")
+
+
+def request(label, round_index, rate, **fields):
+    return {
+        "label": label,
+        "round": round_index,
+        "kind": "short",
+        "category": "prose",
+        "wall_s": 2.0,
+        "cached_tokens": 0,
+        "ttft_s": 0.5,
+        "prefill_tps": 1000.0,
+        "decode_tps": rate,
+        "draft_n": 40,
+        "draft_accepted": 20,
+        "cycles": 10,
+        "reasoning_tokens": 0,
+        "finish_reason": "stop",
+        "content_chars": 5,
+        **fields,
+    }
+
+
+class BenchReportTest(unittest.TestCase):
+    def report(self, rows, finished, rounds, recommended=False):
+        labels = dict.fromkeys(label for label, _ in finished)
+        meta = {
+            "models": [{"label": label} for label in labels],
+            "rounds": rounds,
+            "recommended": recommended,
+            "machine": {},
+        }
+        starts = [{"label": x, "round": n, "load_s": 1.0} for x, n in finished]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "meta.json").write_text(json.dumps(meta))
+            for name, records in (("requests", rows), ("starts", starts)):
+                (out / f"{name}.jsonl").write_text(
+                    "".join(json.dumps(record) + "\n" for record in records)
+                )
+            return bench.report(out)
+
+    def test_rates_are_the_median_of_the_finished_rounds_means(self):
+        saved_before_content_chars = request("a", 1, 50.0)
+        del saved_before_content_chars["content_chars"]
+        rows = [
+            request("a", 0, 10.0, draft_accepted=30),
+            request("a", 0, 30.0),
+            saved_before_content_chars,
+            request("a", 2, 400.0),
+            request("a", 3, 9000.0),  # the run stopped in this round
+            request("a", 0, 7.0, kind="long", category="9k", ttft_s=2.5),
+        ]
+        text = self.report(rows, [("a", 0), ("a", 1), ("a", 2)], rounds=3)
+        self.assertIn("| Decode, all short prompts (tok/s) | 50.0 |", text)
+        self.assertIn("| Decode after 9k prompt | 7.0 |", text)
+        self.assertIn("| Prefill, 9k (tok/s) | 1,000 |", text)
+        self.assertIn("| Time to first token, 9k | 2.5 s |", text)
+        self.assertIn("| Draft tokens per cycle, short prompts | 3.25 |", text)
+        self.assertIn("Left out 1 request(s)", text)
+        self.assertIn("decode spread between rounds: a 1900%", text)
+        self.assertNotIn("finished", text)
+
+    def test_a_model_short_of_rounds_is_named(self):
+        rows = [request("a", n, 80.0) for n in range(3)] + [request("b", 0, 40.0)]
+        finished = [("a", 0), ("a", 1), ("a", 2), ("b", 0)]
+        text = self.report(rows, finished, rounds=3)
+        self.assertIn("b finished 1 of 3 rounds", text)
+        self.assertNotIn("a finished", text)
+
+    def test_requests_that_skew_a_figure_are_counted(self):
+        rows = [
+            request("a", 0, 80.0),
+            request("a", 0, None, content_chars=0),
+            request("a", 0, 80.0, finish_reason="length"),
+            request("a", 0, 80.0, kind="long", category="9k", cached_tokens=64),
+        ]
+        greedy = self.report(rows, [("a", 0)], rounds=1)
+        self.assertIn("1 request(s) returned no decode rate", greedy)
+        self.assertIn("1 request(s) returned no answer", greedy)
+        self.assertIn("1 long request(s) hit a prefix cache", greedy)
+        self.assertNotIn("max_tokens", greedy)  # the greedy caps are short by design
+        recommended = self.report(rows, [("a", 0)], rounds=1, recommended=True)
+        self.assertIn("1 request(s) ended at max_tokens", recommended)
+
 
 class BenchUnitTest(unittest.TestCase):
     def test_rotation(self):
@@ -454,6 +582,38 @@ class BenchUnitTest(unittest.TestCase):
             base = f"http://127.0.0.1:{silent.getsockname()[1]}"
             with self.assertRaises(bench.BenchError):
                 bench.complete(base, "m", "hi", 8, 0.2)
+
+    def test_complete_reads_the_servers_timings(self):
+        reply = {
+            "choices": [{"message": {"content": "four"}, "finish_reason": "stop"}],
+            "usage": {"completion_tokens": 9, "prompt_tokens": 5},
+            "timings": {
+                "prompt_ms": 2500.0,
+                "prompt_per_second": 600.0,
+                "predicted_per_second": 80.0,
+            },
+        }
+        with mock.patch.object(bench, "http_json", return_value=reply):
+            row = bench.complete("http://x", "m", "hi", 8, 1)
+        self.assertEqual(
+            (row["ttft_s"], row["prefill_tps"], row["decode_tps"]), (2.5, 600.0, 80.0)
+        )
+        self.assertEqual((row["content_chars"], row["finish_reason"]), (4, "stop"))
+
+    def test_splash_commit_is_only_for_a_launcher_git_tracks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t"]
+            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull)
+            for name in ("splash", "installed"):
+                (Path(tmp) / name).write_text("")
+            for args in (["init"], ["add", "splash"], ["commit", "-m", "x"]):
+                subprocess.run([*git, *args], env=env, check=True, capture_output=True)
+            head = subprocess.run(
+                [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+            self.assertEqual(bench.splash_commit(f"{tmp}/splash"), head)
+            # As Homebrew's launcher, which sits inside Homebrew's own repository.
+            self.assertIsNone(bench.splash_commit(f"{tmp}/installed"))
 
     def test_long_prompts_share_no_cacheable_prefix(self):
         # The shorter long prompt's source is a prefix of the longer one's,
@@ -499,6 +659,26 @@ class BenchUnitTest(unittest.TestCase):
             with self.assertRaises(bench.BenchError):
                 bench.load_config(path, only="nope")
 
+    def test_config_entries_need_a_label_of_their_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            for config, message in (
+                ({"models": [{"model": "r/a:1"}]}, "needs a label"),
+                (
+                    {
+                        "models": [{"label": "a", "model": "r/a:1"}],
+                        "tuning": [{"label": "a", "model": "r/b:1"}],
+                    },
+                    "duplicate labels",
+                ),
+            ):
+                path.write_text(json.dumps(config))
+                with (
+                    self.subTest(message),
+                    self.assertRaisesRegex(bench.BenchError, message),
+                ):
+                    bench.load_config(path, only="a")
+
     def test_variants_names_root_folder_and_sharded_files(self):
         listing = [
             {"path": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", "size": 17_000_000_000},
@@ -513,6 +693,11 @@ class BenchUnitTest(unittest.TestCase):
             {"path": "Muse-Glimmer-1.5-30B-BF16-00001-of-00002.gguf", "size": 40e9},
             {"path": "Muse-Glimmer-1.5-30B-BF16-00002-of-00002.gguf", "size": 21e9},
             {"path": "mmproj-F16.gguf", "size": 1e9},
+            # Files published beside a model, which splash does not serve.
+            {"path": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "size": 2e9},
+            {"path": "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", "size": 3e9},
+            {"path": "mtp-Muse-Glimmer-1.5-30B-Q8_0.gguf", "size": 1e9},
+            {"path": "Muse-Glimmer-1.5-30B.imatrix.gguf", "size": 1e7},
             {"path": "README.md", "size": 1},
         ]
         response = mock.MagicMock()

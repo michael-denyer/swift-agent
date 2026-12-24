@@ -21,8 +21,9 @@ Rates are the server's own `timings`: decode tok/s is `predicted_per_second`
 `prompt_per_second` (uncached prompt tokens over the time to the first
 emission), and the draft's yield per cycle is 1 + accepted / cycles where the
 server reports cycles. Each round's figure for a model is the mean over its
-requests of a category; the report gives the median over rounds. It leaves out
-a round that did not finish, and a run in which a model failed exits with
+requests of a category; the report gives the median over rounds, but pools the
+draft's yield and acceptance over all of them. It leaves out a round that did
+not finish and names the model, and a run in which a model failed exits with
 status 1.
 
 Python standard library only (3.9+), as swift-ask.
@@ -56,6 +57,9 @@ WARMUP_TEXT = "Count upward from 1 to 20, one number a line."
 # Requests to the local server go direct: a proxy would sit inside the timing.
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 SHORT_CATEGORIES_ORDER = ("prose", "code", "json", "edit", "math", "sql")
+INTERRUPTS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# Drafts and importance matrices, which splash does not serve as models.
+COMPANION = re.compile(r"^(mtp-|dflash-|imatrix)|[.-]imatrix$")
 
 
 class BenchError(RuntimeError):
@@ -67,26 +71,25 @@ class BenchError(RuntimeError):
 
 def load_config(path, only=None, tuning=False):
     config = json.loads(Path(path).read_text())
-    models = list(config.get("models", []))
+    models = config.get("models", [])
+    entries = [*models, *config.get("tuning", [])]
+    for model in entries:
+        if not model.get("model") or not model.get("label"):
+            raise BenchError(f"each model needs a label and a model: {model}")
+        model.setdefault("args", [])
+    by_label = {model["label"]: model for model in entries}
+    if len(by_label) != len(entries):
+        raise BenchError(f"duplicate labels in {path}")
     if tuning:
-        models += config.get("tuning", [])
+        models = entries
     if only:
-        wanted = [label.strip() for label in only.split(",") if label.strip()]
-        by_label = {model["label"]: model for model in models}
-        by_label.update({model["label"]: model for model in config.get("tuning", [])})
+        wanted = dict.fromkeys(x.strip() for x in only.split(",") if x.strip())
         missing = [label for label in wanted if label not in by_label]
         if missing:
             raise BenchError(f"no model labelled {', '.join(missing)} in {path}")
         models = [by_label[label] for label in wanted]
-    labels = [model["label"] for model in models]
-    if len(set(labels)) != len(labels):
-        raise BenchError(f"duplicate labels in {path}")
     if not models:
         raise BenchError(f"no models to run from {path}")
-    for model in models:
-        if not model.get("model") or not model.get("label"):
-            raise BenchError(f"each model needs a label and a model: {model}")
-        model.setdefault("args", [])
     return config.get("common_args", []), models
 
 
@@ -136,8 +139,12 @@ def http_json(url, body=None, timeout=30.0):
         with DIRECT.open(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
-        detail = error.read().decode(errors="replace")[:500]
-        error.close()
+        try:
+            detail = error.read().decode(errors="replace")[:500]
+        except (OSError, http.client.HTTPException) as cut_off:
+            detail = f"unreadable reply: {cut_off}"
+        finally:
+            error.close()
         raise BenchError(f"HTTP {error.code}: {detail}") from None
     # A timeout, a dropped or cut-off reply, or one that is not JSON.
     except (OSError, ValueError, http.client.HTTPException) as error:
@@ -292,17 +299,22 @@ class Server:
         the launcher has already exited."""
         if self.process is None:
             return
-        for signum, wait in self.stop_steps:
-            if not self.running():
-                break
-            self.signal(signum)
-            deadline = time.monotonic() + wait
-            while self.running() and time.monotonic() < deadline:
-                time.sleep(0.1)
-        # The engine is a child of the launcher; wait for the port to close.
-        deadline = time.monotonic() + 30
-        while answering(self.base) and time.monotonic() < deadline:
-            time.sleep(0.5)
+        # Nothing else stops the server, so an interrupt waits until it is gone.
+        unblocked = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
+        try:
+            for signum, wait in self.stop_steps:
+                if not self.running():
+                    break
+                self.signal(signum)
+                deadline = time.monotonic() + wait
+                while self.running() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+            # The engine is a child of the launcher; wait for the port to close.
+            deadline = time.monotonic() + 30
+            while answering(self.base) and time.monotonic() < deadline:
+                time.sleep(0.5)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, unblocked)
 
     def log_tail(self, lines=25):
         try:
@@ -485,6 +497,8 @@ def cmd_variants(args):
         if not path.endswith(".gguf") or "mmproj" in path.lower():
             continue
         name = path.rsplit("/", 1)[-1][: -len(".gguf")]
+        if COMPANION.search(name.lower()):
+            continue
         variant = path.split("/", 1)[0] if "/" in path else name
         variant = re.sub(r"-\d{5}-of-\d{5}$", "", variant)
         variant = variant.replace(stem + "-", "", 1)
@@ -631,18 +645,26 @@ def report(out):
             f"- Left out {len(recorded) - len(rows)} request(s) from rounds that"
             " did not finish."
         )
+    for label in labels:
+        done = sum(name == label for name, _ in finished)
+        if done < meta["rounds"]:
+            notes.append(f"- {label} finished {done} of {meta['rounds']} rounds.")
     if cached:
         notes.append(
             f"- {len(cached)} long request(s) hit a prefix cache, so their prefill is not cold."
         )
-    if meta.get("recommended"):
-        unfinished = [
-            r for r in rows if r["finish_reason"] == "length" or r["content_chars"] == 0
-        ]
-        if unfinished:
-            notes.append(
-                f"- {len(unfinished)} request(s) ended at max_tokens or without an answer."
-            )
+    unrated = sum(row["decode_tps"] is None for row in rows)
+    if unrated:
+        notes.append(
+            f"- {unrated} request(s) returned no decode rate, so the rates leave them out."
+        )
+    unanswered = sum(row.get("content_chars") == 0 for row in rows)
+    if unanswered:
+        notes.append(f"- {unanswered} request(s) returned no answer.")
+    # The greedy caps are meant to cut answers short.
+    cut_off = sum(row["finish_reason"] == "length" for row in rows)
+    if cut_off and meta.get("recommended"):
+        notes.append(f"- {cut_off} request(s) ended at max_tokens.")
     spread = []
     for label in labels:
         rates = {}
@@ -676,7 +698,8 @@ def cmd_report(args):
 
 
 def splash_command(path):
-    return [str(Path(path).expanduser())] if "/" in path else [path]
+    # Path shortens "./splash" to "splash", which would run the one on PATH.
+    return [os.path.abspath(Path(path).expanduser())] if "/" in path else [path]
 
 
 def splash_version(path):
@@ -695,18 +718,21 @@ def splash_version(path):
 
 
 def splash_commit(path):
-    """The commit of a source checkout's launcher, such as a PR's build."""
+    """The commit of a source checkout's launcher, such as a PR's build. None for
+    a launcher git does not track, such as Homebrew's inside its own repository."""
     if "/" not in path:
         return None
+    folder, name = os.path.split(Path(path).expanduser())
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         result = subprocess.run(
-            ["git", "-C", str(Path(path).expanduser().parent), "rev-parse", "HEAD"],
+            # The second name fails the command unless git tracks the launcher.
+            ["git", "-C", folder or ".", "rev-parse", "HEAD", f":./{name}"],
             capture_output=True,
-            check=False,
+            check=True,
             text=True,
             timeout=10,
         )
-        return result.stdout.strip() or None
+        return result.stdout.split()[0]
     return None
 
 
@@ -736,7 +762,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
 
-    def serving(p):
+    def serving(p, default_out):
         p.add_argument(
             "--splash",
             default="splash",
@@ -748,7 +774,7 @@ def parse_args(argv=None):
             "--tuning", action="store_true", help="add the config's tuning entries"
         )
         p.add_argument("--port", type=int, default=8123)
-        p.add_argument("--out", help="results directory (default: bench/results/DATE)")
+        p.add_argument("--out", help=f"results directory (default: {default_out})")
         p.add_argument(
             "--ready-timeout",
             type=float,
@@ -757,7 +783,7 @@ def parse_args(argv=None):
         )
 
     run = sub.add_parser("run", help="measure every model over several rounds")
-    serving(run)
+    serving(run, "bench/results/DATE")
     run.add_argument("--prompts", default=str(DEFAULT_PROMPTS))
     run.add_argument("--rounds", type=int, default=3)
     run.add_argument("--warmup", type=int, default=2)
@@ -776,20 +802,20 @@ def parse_args(argv=None):
     run.add_argument(
         "--keep-going",
         action="store_true",
-        help="skip a model that fails; the run still exits 1",
+        help="go on to the next model when one fails; the run still exits 1",
     )
     run.add_argument(
         "--recommended",
         action="store_true",
-        help="send each model's effort from the config and the family's sampling"
-        " (default: greedy, thinking off)",
+        help="send each model's effort from the config and no sampling fields, so"
+        " splash applies the family's (default: greedy, thinking off)",
     )
     run.set_defaults(func=cmd_run)
 
     prefetch = sub.add_parser(
         "prefetch", help="download and first-start each model once"
     )
-    serving(prefetch)
+    serving(prefetch, "bench/results/prefetch")
     prefetch.set_defaults(func=cmd_prefetch)
 
     variants = sub.add_parser("variants", help="list a GGUF repository's variants")
