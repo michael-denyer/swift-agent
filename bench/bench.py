@@ -155,7 +155,7 @@ def ready(base):
     try:
         with DIRECT.open(f"{base}/ready", timeout=5) as response:
             return response.status == 200
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return False
 
 
@@ -167,6 +167,8 @@ def answering(base):
         return True
     except (OSError, ValueError):
         return False
+    except http.client.HTTPException:  # something that does not speak HTTP
+        return True
 
 
 def served_model(base):
@@ -656,7 +658,8 @@ def report(out):
     unrated = sum(row["decode_tps"] is None for row in rows)
     if unrated:
         notes.append(
-            f"- {unrated} request(s) returned no decode rate, so the rates leave them out."
+            f"- {unrated} request(s) returned no decode rate, so the decode rates"
+            " leave them out."
         )
     unanswered = sum(row.get("content_chars") == 0 for row in rows)
     if unanswered:
@@ -699,7 +702,8 @@ def cmd_report(args):
 
 def splash_command(path):
     # Path shortens "./splash" to "splash", which would run the one on PATH.
-    return [os.path.abspath(Path(path).expanduser())] if "/" in path else [path]
+    # absolute() keeps "..", which os.path.abspath gets wrong after a symlink.
+    return [str(Path(path).expanduser().absolute())] if "/" in path else [path]
 
 
 def splash_version(path):
@@ -723,10 +727,13 @@ def splash_commit(path):
     if "/" not in path:
         return None
     folder, name = os.path.split(Path(path).expanduser())
+    # A git hook exports GIT_DIR, which git obeys over -C.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         result = subprocess.run(
             # The second name fails the command unless git tracks the launcher.
             ["git", "-C", folder or ".", "rev-parse", "HEAD", f":./{name}"],
+            env=env,
             capture_output=True,
             check=True,
             text=True,
@@ -828,9 +835,11 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def interrupt(signum, _frame):
-    # Ignored from here on, so that a repeat cannot cut the cleanup short.
-    signal.signal(signum, signal.SIG_IGN)
+def interrupt(_signum, _frame):
+    # The first one starts the cleanup, and no later one may cut it short. SIG_IGN
+    # would make Python complain about a signal that has already arrived.
+    for signum in INTERRUPTS:
+        signal.signal(signum, lambda *_: None)
     raise KeyboardInterrupt
 
 
@@ -848,7 +857,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     # splash runs in its own session, so only this script's cleanup stops it.
-    for signum in (signal.SIGTERM, signal.SIGHUP):
+    for signum in INTERRUPTS:
         if signal.getsignal(signum) != signal.SIG_IGN:  # as under nohup
             signal.signal(signum, interrupt)
     sys.exit(main())

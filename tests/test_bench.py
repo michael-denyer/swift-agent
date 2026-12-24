@@ -69,7 +69,7 @@ FAKE_SPLASH = textwrap.dedent(
             content = body["messages"][0]["content"]
             if fault == "second-prompt" and content.endswith("] c"):
                 self.send_error(500); return
-            if fault == "hang":
+            if fault in ("hang", "slow stop"):
                 time.sleep(120)
             n = min(body["max_tokens"], 100)
             thought = 0 if body["reasoning_effort"] == "none" else n // 2
@@ -85,7 +85,12 @@ FAKE_SPLASH = textwrap.dedent(
                 "metrics": {"speculation": {"cycles": 20}},
             })
     server = http.server.HTTPServer(("127.0.0.1", port), H)
-    signal.signal(signal.SIGINT, lambda *a: sys.exit(0))
+    def stop(*a):
+        if fault == "slow stop":
+            open(os.environ["PIDS"] + ".stopping", "w").close()
+            time.sleep(1)
+        sys.exit(0)
+    signal.signal(signal.SIGINT, stop)
     server.serve_forever()
     """
 )
@@ -421,6 +426,45 @@ class BenchRunTest(unittest.TestCase):
         self.assertEqual(process.wait(timeout=60), 130)
         self.assertFalse(alive(int(pids.read_text().split()[0])))
 
+    def test_more_signals_during_the_cleanup_change_nothing(self):
+        # A shell starts background jobs with SIGINT ignored, and bench.py would
+        # inherit that.
+        inherited = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, inherited)
+        for first in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(first.name):
+                pids = self.tmp / first.name
+                self.bodies.unlink(missing_ok=True)
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(BENCH_PATH),
+                        *self.run_args(f"{pids}.out", "--only", "glimmer"),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=self.bench_env(FAULT="slow stop", PIDS=str(pids)),
+                )
+                self.addCleanup(process.kill)
+                self.addCleanup(kill_recorded, pids)
+                self.assertTrue(wait_until(self.bodies.exists), "no request arrived")
+                process.send_signal(first)
+                stopping = Path(f"{pids}.stopping")
+                self.assertTrue(wait_until(stopping.exists), "no cleanup started")
+                for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    process.send_signal(signum)
+                _, stderr = process.communicate(timeout=60)
+                self.assertEqual(stderr, "bench: interrupted\n")
+                self.assertEqual(process.returncode, 130)
+                pid = int(pids.read_text().split()[0])
+                # Not at once: init may still have to reap it. The server exits by
+                # itself after 1 s, so a longer wait would hide a stop() that
+                # returns early.
+                self.assertTrue(
+                    wait_until(lambda pid=pid: not alive(pid), 0.5), "it survived"
+                )
+
     def test_stop_kills_a_child_that_outlives_the_launcher(self):
         child_pid = self.tmp / "child.pid"
         launcher = self.tmp / "launcher.py"
@@ -456,30 +500,34 @@ class BenchRunTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: not alive(pid)), "the child survived")
 
     def test_an_interrupt_during_stop_still_kills_the_server(self):
-        server = bench.Server(
-            ["unused"], "m", [], free_port(), self.tmp / "server.log", online=True
-        )
-        server.stop_steps = ((signal.SIGINT, 1), (signal.SIGKILL, 5))
-        started = self.tmp / "started"
         code = (
-            "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
-            f"open({str(started)!r}, 'w').close(); time.sleep(120)"
+            "import signal, sys, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+            "open(sys.argv[1], 'w').close(); time.sleep(120)"
         )
-        server.process = subprocess.Popen(
-            [sys.executable, "-c", code], start_new_session=True
-        )
-        self.addCleanup(server.process.wait)
-        self.addCleanup(server.process.kill)
-        self.assertTrue(wait_until(started.exists), "the server never started")
-        for signum, handler in (
-            (signal.SIGINT, signal.default_int_handler),
-            (signal.SIGALRM, lambda *_: os.kill(os.getpid(), signal.SIGINT)),
-        ):
-            self.addCleanup(signal.signal, signum, signal.signal(signum, handler))
-        signal.setitimer(signal.ITIMER_REAL, 0.2)
-        with self.assertRaises(KeyboardInterrupt):
-            server.stop()
-        self.assertIsNotNone(server.process.poll(), "the server survived")
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        for signum in (*signals, signal.SIGALRM):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        for signum in signals:
+            with self.subTest(signum.name):
+                server = bench.Server(
+                    ["unused"], "m", [], free_port(), self.tmp / "log", online=True
+                )
+                server.stop_steps = ((signal.SIGINT, 1), (signal.SIGKILL, 5))
+                started = self.tmp / f"started-{signum.name}"
+                server.process = subprocess.Popen(
+                    [sys.executable, "-c", code, str(started)], start_new_session=True
+                )
+                self.addCleanup(server.process.wait)
+                self.addCleanup(server.process.kill)
+                self.assertTrue(wait_until(started.exists), "the server never started")
+                signal.signal(signum, bench.interrupt)
+                signal.signal(
+                    signal.SIGALRM, lambda *_, s=signum: os.kill(os.getpid(), s)
+                )
+                signal.setitimer(signal.ITIMER_REAL, 0.2)
+                with self.assertRaises(KeyboardInterrupt):
+                    server.stop()
+                self.assertIsNotNone(server.process.poll(), "the server survived")
 
 
 def request(label, round_index, rate, **fields):
@@ -558,7 +606,10 @@ class BenchReportTest(unittest.TestCase):
             request("a", 0, 80.0, kind="long", category="9k", cached_tokens=64),
         ]
         greedy = self.report(rows, [("a", 0)], rounds=1)
-        self.assertIn("1 request(s) returned no decode rate", greedy)
+        self.assertIn(
+            "1 request(s) returned no decode rate, so the decode rates leave them out",
+            greedy,
+        )
         self.assertIn("1 request(s) returned no answer", greedy)
         self.assertIn("1 long request(s) hit a prefix cache", greedy)
         self.assertNotIn("max_tokens", greedy)  # the greedy caps are short by design
@@ -583,6 +634,35 @@ class BenchUnitTest(unittest.TestCase):
             with self.assertRaises(bench.BenchError):
                 bench.complete(base, "m", "hi", 8, 0.2)
 
+    def test_a_reply_that_is_not_http_is_not_ready(self):
+        import socket
+        import threading
+
+        def reply(listener):
+            for _ in range(2):
+                connection, _ = listener.accept()
+                with connection:
+                    connection.recv(4096)
+                    connection.sendall(b"garbage\r\n\r\n")
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            threading.Thread(target=reply, args=(listener,), daemon=True).start()
+            base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            self.assertFalse(bench.ready(base))
+            self.assertTrue(bench.answering(base))
+
+    def test_a_splash_path_through_a_symlink_runs_the_file_it_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "checkout" / "sub").mkdir(parents=True)
+            (root / "link").symlink_to(root / "checkout" / "sub")
+            launcher = root / "checkout" / "splash"
+            launcher.write_text("#!/bin/sh\necho named\n")
+            launcher.chmod(0o755)
+            self.assertEqual(bench.splash_version(f"{tmp}/link/../splash"), "named")
+
     def test_complete_reads_the_servers_timings(self):
         reply = {
             "choices": [{"message": {"content": "four"}, "finish_reason": "stop"}],
@@ -601,19 +681,22 @@ class BenchUnitTest(unittest.TestCase):
         self.assertEqual((row["content_chars"], row["finish_reason"]), (4, "stop"))
 
     def test_splash_commit_is_only_for_a_launcher_git_tracks(self):
+        # A git hook's GIT_DIR would send these commits to the caller's repository.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
         with tempfile.TemporaryDirectory() as tmp:
             git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t"]
-            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull)
             for name in ("splash", "installed"):
                 (Path(tmp) / name).write_text("")
             for args in (["init"], ["add", "splash"], ["commit", "-m", "x"]):
                 subprocess.run([*git, *args], env=env, check=True, capture_output=True)
-            head = subprocess.run(
-                [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
-            ).stdout.strip()
-            self.assertEqual(bench.splash_commit(f"{tmp}/splash"), head)
-            # As Homebrew's launcher, which sits inside Homebrew's own repository.
-            self.assertIsNone(bench.splash_commit(f"{tmp}/installed"))
+            head = subprocess.check_output(
+                [*git, "rev-parse", "HEAD"], env=env, text=True
+            ).strip()
+            with mock.patch.dict(os.environ, GIT_DIR=f"{tmp}/not-a-repository"):
+                self.assertEqual(bench.splash_commit(f"{tmp}/splash"), head)
+                # As Homebrew's launcher, inside Homebrew's own repository.
+                self.assertIsNone(bench.splash_commit(f"{tmp}/installed"))
 
     def test_long_prompts_share_no_cacheable_prefix(self):
         # The shorter long prompt's source is a prefix of the longer one's,
